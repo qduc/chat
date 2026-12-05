@@ -176,6 +176,102 @@ describe('wire v2 consumer', () => {
   });
 });
 
+describe('live answer text', () => {
+  const text = (delta: string, extra: Record<string, unknown> = {}) =>
+    live([{ type: 'text_delta', payload: { turnId: 't1', delta, ...extra } }]);
+  const liveCall = (callId: string) =>
+    live([
+      {
+        type: 'tool_call_streaming_delta',
+        payload: {
+          turnId: 't1',
+          callId,
+          callIndex: 0,
+          toolName: 'journal',
+          arguments: '{"mode":"read"}',
+        },
+      },
+    ]);
+
+  test('streams text as it arrives, and the accepted message adds nothing when it agrees', () => {
+    const { consumer, tokens, events } = harness();
+    consumer.frame('chatforge-conversation', meta);
+    consumer.frame(undefined, text('Hel', { messageId: 'a1' }));
+    consumer.frame(undefined, text('lo', { messageId: 'a1' }));
+    expect(tokens).toEqual(['Hel', 'lo']);
+    consumer.frame(undefined, accepted(2, [message('a1', 'assistant', 'Hello')]));
+    const result = consumer.finish();
+    expect(tokens).toEqual(['Hel', 'lo']);
+    expect(result.content).toBe('Hello');
+    expect(
+      events.filter((e) => e.type === 'message_event' && e.value.type === 'content')
+    ).toHaveLength(2);
+  });
+
+  test('the accepted message supplies only the tail the stream missed', () => {
+    const { consumer, tokens } = harness();
+    consumer.frame('chatforge-conversation', meta);
+    consumer.frame(undefined, text('Hel'));
+    consumer.frame(undefined, accepted(2, [message('a1', 'assistant', 'Hello')]));
+    expect(tokens).toEqual(['Hel', 'lo']);
+    expect(consumer.finish().content).toBe('Hello');
+  });
+
+  test('accepted text that contradicts the stream fails the boundary and shows nothing more', () => {
+    const { consumer, tokens } = harness();
+    consumer.frame('chatforge-conversation', meta);
+    consumer.frame(undefined, text('Hello'));
+    expect(() =>
+      consumer.frame(undefined, accepted(2, [message('a1', 'assistant', 'Goodbye')]))
+    ).toThrow(WireProtocolError);
+    expect(tokens).toEqual(['Hello']);
+  });
+
+  test('streamed text for one message cannot be accepted as another', () => {
+    const { consumer } = harness();
+    consumer.frame('chatforge-conversation', meta);
+    consumer.frame(undefined, text('Hi', { messageId: 'a1' }));
+    expect(() =>
+      consumer.frame(undefined, accepted(2, [message('other', 'assistant', 'Hi')]))
+    ).toThrow(WireProtocolError);
+  });
+
+  test('a live tool call shows where it happened, and the accepted call is not a second one', () => {
+    const { consumer, events, tokens } = harness();
+    consumer.frame('chatforge-conversation', meta);
+    consumer.frame(undefined, text('Let me look. '));
+    consumer.frame(undefined, liveCall('call_1'));
+    consumer.frame(undefined, text('Done.'));
+    consumer.frame(
+      undefined,
+      accepted(4, [
+        toolCalled('call_1'),
+        message('a1', 'assistant', 'Let me look. Done.'),
+        message('tool-3', 'tool', 'ok', { executionId: 'call_1' }),
+      ])
+    );
+    consumer.finish();
+    const order = events.filter((e) => e.type === 'message_event').map((e) => e.value.type);
+    expect(order).toEqual(['content', 'tool_call', 'content']);
+    expect(events.filter((e) => e.type === 'tool_call')).toHaveLength(1);
+    expect(events.find((e) => e.type === 'tool_call')?.value.function.arguments).toBe(
+      '{"mode":"read"}'
+    );
+    expect(events.find((e) => e.type === 'tool_output')?.value).toMatchObject({
+      tool_call_id: 'call_1',
+      name: 'journal',
+    });
+    expect(tokens.join('')).toBe('Let me look. Done.');
+  });
+
+  test('a reply with no live text still shows the accepted text (producer without live text)', () => {
+    const { consumer, tokens } = harness();
+    consumer.frame('chatforge-conversation', meta);
+    consumer.frame(undefined, accepted(2, [message('a1', 'assistant', 'All at once')]));
+    expect(tokens).toEqual(['All at once']);
+  });
+});
+
 describe('wire frame parser and stream reader', () => {
   const sse = (event: string | undefined, data: unknown, id?: number) =>
     `${id !== undefined ? `id: ${id}\n` : ''}${event ? `event: ${event}\n` : ''}data: ${JSON.stringify(data)}\n\n`;

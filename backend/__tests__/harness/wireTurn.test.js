@@ -109,6 +109,19 @@ describe('agent-wire v2 turn output', () => {
     assert.ok(live.length > 0);
     assert.ok(live.some((e) => e.changes.some((c) => c.type === 'reasoning_delta' && c.payload.delta === 'Let me look.')));
     assert.ok(live.every((e) => !('seq' in e) && !('occurredAt' in e)));
+
+    // The answer streams as live text, tied to the message that is then accepted, and equals it.
+    const liveChanges = live.flatMap((e) => e.changes);
+    const text = liveChanges.filter((c) => c.type === 'text_delta');
+    assert.ok(text.length > 0);
+    assert.equal(text.map((c) => c.payload.delta).join(''), assistant.text);
+    assert.ok(text.every((c) => c.payload.messageId === assistant.id));
+    // A call goes out live with its arguments, before the text that follows the tool round.
+    const callIndex = liveChanges.findIndex((c) => c.type === 'tool_call_streaming_delta');
+    assert.equal(liveChanges[callIndex].payload.arguments, '{"mode":"read"}');
+    assert.ok(callIndex < liveChanges.findIndex((c) => c.type === 'text_delta'));
+    // None of it is an accepted fact.
+    assert.equal(accepted.some((e) => e.changes.some((c) => c.type === 'text_delta')), false);
   });
 
   test('live progress is not saved as history, and accepted results are saved once', async () => {
@@ -140,7 +153,8 @@ describe('agent-wire v2 turn output', () => {
     const meta = conversationOf(res);
     const envelopes = frames(res.text).filter((f) => !f.event).map((f) => parseAgentEventEnvelopeV2(f.data, meta.id));
     const live = envelopes.filter((e) => e.kind === 'live').flatMap((e) => e.changes.map((c) => c.type));
-    assert.deepEqual(live, ['error', 'turn_failed']);
+    // The error notice is saved text, so it streams like text; then the failure itself.
+    assert.deepEqual([...live], ['text_delta', 'error', 'turn_failed']);
     const accepted = envelopes.filter((e) => e.kind === 'accepted');
     assert.equal(accepted.at(-1).changes.some((c) => c.type === 'error'), false);
     const assistant = accepted.at(-1).changes.find((c) => c.payload.message?.role === 'assistant').payload.message;

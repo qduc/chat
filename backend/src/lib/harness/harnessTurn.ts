@@ -170,6 +170,7 @@ export async function handleTurnWireHarness(args: HarnessTurnStreamingArgs): Pro
         assistantSeq,
         readCommit: createCommitReader(conversationId, userId),
         persistence,
+        messageId: () => (persistence as { assistantMessageId?: string | null }).assistantMessageId ?? null,
       }),
     { cancelOnDisconnect: !requestsTools(args.body) },
   );

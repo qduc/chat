@@ -9,9 +9,10 @@
  *   starts, and one atomic batch at the final commit (tool calls, tool results, assistant message).
  * - **Live** envelope: progress with no cursor (reasoning, tool progress, retries, errors).
  *   Never saved as history; a reload shows only what an accepted envelope carried.
- * - Streamed answer text has no wire v2 form: `text_delta` exists only as an accepted
- *   change (it needs a cursor per delta) and ChatForge checkpoints text every few seconds, not per
- *   delta. The text arrives in the final accepted message; it is not streamed.
+ * - Answer text streams as live `text_delta` (agent-wire 0.2.4): ChatForge does not journal deltas, so
+ *   it cannot accept them. The accepted assistant message supersedes the streamed text and is what a
+ *   reload shows. Tool calls go out live too, with their arguments, so a consumer can show text and
+ *   calls in the order they happened.
  * - ChatForge's own conversation metadata travels as a separate SSE event named
  *   `chatforge-conversation`, outside the wire vocabulary.
  */
@@ -38,6 +39,8 @@ export type WireTurnOutputOptions = {
   readonly readCommit: CommitReader;
   /** ChatForge's persistence, for the conversation metadata event. */
   readonly persistence?: unknown;
+  /** The id the assistant message will be accepted as; named on live text so a consumer can tie them. */
+  readonly messageId?: () => string | null;
 };
 
 type Change = AgentEventEnvelopeV2['changes'][number];
@@ -49,6 +52,7 @@ export class WireTurnOutput implements TurnOutput {
   private readonly assistantSeq: number;
   private readonly readCommit: CommitReader;
   private readonly persistence: unknown;
+  private readonly messageId: () => string | null;
   private lastAcceptedSeq = 0;
   private ended = false;
 
@@ -59,6 +63,7 @@ export class WireTurnOutput implements TurnOutput {
     this.assistantSeq = options.assistantSeq;
     this.readCommit = options.readCommit;
     this.persistence = options.persistence;
+    this.messageId = options.messageId ?? (() => null);
   }
 
   get writableEnded(): boolean {
@@ -75,23 +80,39 @@ export class WireTurnOutput implements TurnOutput {
   }
 
   chunk(delta: Record<string, unknown>): void {
+    if (typeof delta.content === 'string') this.text(delta.content);
     if (typeof delta.reasoning_content === 'string' && delta.reasoning_content) {
       this.live([{ type: 'reasoning_delta', payload: { turnId: this.turnId, delta: delta.reasoning_content } }]);
     }
     if (Array.isArray(delta.tool_calls)) {
-      const calls = delta.tool_calls as Array<{ id?: string; index?: number; function?: { name?: string } }>;
+      const calls = delta.tool_calls as Array<{
+        id?: string;
+        index?: number;
+        function?: { name?: string; arguments?: string };
+      }>;
       this.live(
         calls.map((call) => ({
           type: 'tool_call_streaming_delta' as const,
-          payload: { turnId: this.turnId, callId: call.id ?? null, callIndex: call.index ?? 0, toolName: call.function?.name ?? null },
+          payload: { turnId: this.turnId, callId: call.id ?? null, callIndex: call.index ?? 0,
+            toolName: call.function?.name ?? null,
+            arguments: call.function?.arguments ?? '',
+          },
         })),
       );
     }
-    // `content`: no live form in wire v2, see the file header. It arrives in the accepted message.
   }
 
-  notice(): void {
-    // Loop-cap and error text are appended to the saved message; the accepted message carries them.
+  notice(text: string): void {
+    // Loop-cap and error text are appended to the saved message, so they stream like any other text.
+    this.text(text);
+  }
+
+  private text(delta: string): void {
+    if (!delta) return;
+    const messageId = this.messageId();
+    this.live([
+      { type: 'text_delta', payload: { turnId: this.turnId, delta, ...(messageId ? { messageId } : {}) } },
+    ]);
   }
 
   toolOutput(output: ToolOutputEvent): void {

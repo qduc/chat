@@ -16,7 +16,7 @@ The Electron release workflow copies `backend/` into `electron/backend/` **witho
 and installs `electron/package-lock.json` on its own. The packaged app therefore resolves
 `@qduc/agent-core` from `electron/node_modules`, and the backend lockfile has no say. Keep the two
 pins identical; they have drifted before (Electron sat on `0.2.0-alpha.1`). The same holds for
-`@qduc/agent-wire` (`0.2.3`, in `backend`, `frontend` and `electron`): `harnessTurn.ts` imports it, so a packaged app
+`@qduc/agent-wire` (`0.2.3` on the pilot branch, `0.2.4` on the live-text branch, in `backend`, `frontend` and `electron`): `harnessTurn.ts` imports it, so a packaged app
 without it would not start.
 
 ### Verifying the pins
@@ -135,7 +135,7 @@ fields appear.
 
 ## agent-wire v2 pilot
 
-ChatForge is the second consumer of `@qduc/agent-wire` (exact `0.2.3`, backend and frontend), next to
+ChatForge is the second consumer of `@qduc/agent-wire` (exact pin; 0.2.3, 0.2.4 with live text; backend, frontend, electron), next to
 Term2. A request with the header `x-agent-wire: 2` gets the same turn answered as wire v2 envelopes
 instead of chat.completion chunks. It is opt-in and versioned: any other value, or a non-streaming
 request, is a `400 unsupported_wire_version` before anything is saved, never an answer in another
@@ -178,11 +178,11 @@ output refuses to write a boundary at or below the last one.
 | Progress | Wire form | After a reload |
 | --- | --- | --- |
 | Reasoning text while streaming | live `reasoning_delta` | gone (raw reasoning is not history; option B in `agent-wire` v2.md) |
-| A model response's tool calls | live `tool_call_streaming_delta` (complete calls, not partial arguments) | the accepted `tool_called` |
+| A model response's tool calls | live `tool_call_streaming_delta` (complete calls with their arguments, not partial ones), in order with the text | the accepted `tool_called` |
 | A tool finishing | live `tool_progress` (`finished`) | the accepted tool `message` |
 | Transport retry | live `retry` | gone |
 | Failure | live `error` + `turn_failed` | the accepted assistant `message` with `isError` |
-| Answer text | **none while streaming** (see gap 1) | the accepted assistant `message` |
+| Answer text, loop-cap and error notices | live `text_delta` (`agent-wire` 0.2.4), tied to the assistant message by `messageId` | the accepted assistant `message`, which supersedes the streamed text |
 | Tool calls, tool results, final text | accepted batch | saved once |
 
 Live envelopes carry no `seq`, `occurredAt` or SSE `id`, and are never saved. The producer validates
@@ -206,18 +206,22 @@ reason and provider names have no change in v2 `0.2.3` that fits; they reach the
   or not at all, and an unmapped fact is not mistaken for an empty boundary.
 - Wire changes become the same `onToken` / `onEvent` calls the SSE reader makes, so the existing chat
   state is fed unchanged.
+- Live `text_delta` goes straight to the UI. The accepted assistant message must agree with it: equal shows
+  nothing more, a longer one shows only the missing tail, one that contradicts it (or names another message id)
+  throws. A live tool call is shown where it happened and its accepted `tool_called` is not a second call.
 - A stream that ends before the assistant message was accepted throws ("reload to see what was saved").
 
 ### Gaps found
 
-1. **No live form for answer text.** In v2 `text_delta` is accepted-only (it needs a cursor per delta),
-   and the live allowlist has no text change. Term2 can accept every delta because it journals each one.
-   ChatForge checkpoints a draft every ~3 s or 500 characters, and a draft's `seq` never changes, so it
-   cannot honestly accept deltas. Result: in wire mode answer text appears when the turn is accepted,
-   not as it streams. Streaming text needs either a live `text_delta` in `agent-wire` (a shared contract
-   change that Term2 would have to re-verify) or ChatForge journaling deltas. Neither is done here.
-2. **Interleaving is lost live.** Wire carries no text offsets, so a live turn shows tool calls before the
-   text; a reload restores the saved interleaving.
+1. **Answer text had no live form in `agent-wire` 0.2.3** (resolved). `text_delta` was accepted-only and needs
+   a cursor per delta, which Term2 can give because it journals each one. ChatForge checkpoints a draft every
+   ~3 s or 500 characters and a draft's `seq` never changes, so it cannot honestly accept deltas.
+   `agent-runtime` branch `wire/live-text-delta` (0.2.4) adds `text_delta` to the live allowlist, like
+   `reasoning_delta`: payload `{turnId, delta}` plus optional `messageId`/`modelStep`, no cursor, superseded
+   by the accepted message. **Not published**: this branch pins 0.2.4 in the manifests and cannot install from
+   a clean lockfile until it is.
+2. **Interleaving** is restored live, because live text and live tool calls share one connection order. The accepted
+   batch still carries no text offsets, so a reload relies on the saved interleaving, as before.
 3. **No change for usage, cost or finish reason** that the chat UI uses per message.
 4. **Tool calls and results commit at the end** (a persistence property, not a wire one), so an accepted
    `tool_called` arrives with its result rather than when the call starts. Live frames cover the gap.
@@ -267,6 +271,17 @@ reload", "a tool waiting for approval shows the same prompt after a reload", and
 streaming" all pass. This change touches no shared contract and no Term2 code, so those are a regression
 check rather than a new proof. Note the Term2 browser itself reads `direct-wire-v2`; its server still emits
 `agent-wire-v2` for external consumers, which ChatForge now is in its own right.
+
+Live text (branch `phase3-live-text`, `agent-wire` 0.2.4 built and packed locally from `agent-runtime`
+`b692ab7`, not published): backend `wireTurn.test.js` also checks that the live text joins to the accepted
+text, carries its `messageId`, follows the live tool call, and is never an accepted change; the consumer
+has 18 tests including a contradicting accepted text, another message id, an accepted-only producer and no
+duplicated tool call. Browser journey on the production build, tool turn with a ~16 s reply: the page showed
+10, 20, 30 and 40 words at 2, 4, 6 and 8 s with the `journal` row already visible; at the end 80 words and
+`w79` once; the reload showed the same 80 words once; the saved rows were `user/final`,
+`assistant/final (1 call)`, `tool/success`; the response held 2 accepted and 82 live envelopes (80 text),
+and the streamed text equalled the accepted text. Term2 against 0.2.4 (package link swapped, then restored):
+the six wire and gateway integration files (38 tests), `tsc --noEmit` and the four browser flows above all pass.
 
 ### Disconnect
 

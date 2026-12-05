@@ -76,6 +76,11 @@ export class WireTurnConsumer {
   private accepted = false;
   private readonly toolNames = new Map<string, string>();
   private toolCallCount = 0;
+  /** Text shown from live `text_delta`; the accepted message supersedes it. */
+  private streamed = '';
+  private streamedMessageId: string | null = null;
+  /** Tool calls already shown live, by call id. */
+  private readonly liveCalls = new Set<string>();
   private readonly accumulator = new MessageEventAccumulator();
 
   constructor(private readonly handlers: Handlers = {}) {
@@ -143,20 +148,15 @@ export class WireTurnConsumer {
           tool: { executionId: string; callId?: string; toolName: string; input: unknown };
         };
         const id = tool.callId ?? tool.executionId;
-        const call = {
-          id,
-          type: 'function',
-          function: {
-            name: tool.toolName,
-            arguments: typeof tool.input === 'string' ? tool.input : JSON.stringify(tool.input),
-          },
-          index: this.toolCallCount,
-        };
         return () => {
-          this.toolCallCount += 1;
           this.toolNames.set(id, tool.toolName);
-          this.handlers.onEvent?.({ type: 'tool_call', value: call });
-          this.addMessageEvent('tool_call', { tool_call_id: id, tool_call_index: call.index });
+          // Already shown live: the accepted call confirms it, it is not a second call.
+          if (this.liveCalls.has(id)) return;
+          this.showToolCall(
+            id,
+            tool.toolName,
+            typeof tool.input === 'string' ? tool.input : JSON.stringify(tool.input)
+          );
         };
       }
       case 'message': {
@@ -172,14 +172,18 @@ export class WireTurnConsumer {
             });
           };
         }
+        // The accepted text supersedes what streamed. Work out what is still to show before applying anything.
+        if (this.streamedMessageId && this.streamedMessageId !== message.id) {
+          throw new WireProtocolError('accepted message is not the one that was streamed');
+        }
+        if (!message.text.startsWith(this.streamed)) {
+          throw new WireProtocolError('accepted text diverges from the streamed text');
+        }
+        const rest = message.text.slice(this.streamed.length);
         return () => {
           this.accepted = true;
           if (message.isError) this.status = 'error';
-          if (message.text) {
-            this.content += message.text;
-            this.handlers.onToken?.(message.text);
-            this.addMessageEvent('content', { text: message.text });
-          }
+          this.showText(rest);
         };
       }
       default:
@@ -192,6 +196,27 @@ export class WireTurnConsumer {
     for (const change of envelope.changes) {
       const payload = change.payload as Record<string, unknown>;
       switch (change.type) {
+        case 'text_delta': {
+          const messageId = typeof payload.messageId === 'string' ? payload.messageId : null;
+          if (messageId) this.streamedMessageId = messageId;
+          const delta = String(payload.delta ?? '');
+          this.streamed += delta;
+          this.showText(delta);
+          break;
+        }
+        case 'tool_call_streaming_delta': {
+          // A complete call, shown where it happened in the text. The accepted tool_called confirms it.
+          const id = typeof payload.callId === 'string' ? payload.callId : null;
+          if (id && typeof payload.toolName === 'string' && !this.liveCalls.has(id)) {
+            this.liveCalls.add(id);
+            this.showToolCall(
+              id,
+              payload.toolName,
+              typeof payload.arguments === 'string' ? payload.arguments : ''
+            );
+          }
+          break;
+        }
         case 'reasoning_delta':
           this.handlers.onEvent?.({ type: 'reasoning', value: payload.delta });
           this.addMessageEvent('reasoning', { text: String(payload.delta ?? '') });
@@ -206,10 +231,30 @@ export class WireTurnConsumer {
             (payload.error as { message?: string } | undefined)?.message ?? 'The turn failed';
           break;
         default:
-          // tool_call_streaming_delta, tool_progress, turn_failed: nothing the UI shows today.
+          // tool_progress, turn_failed: nothing the UI shows today.
           break;
       }
     }
+  }
+
+  private showText(text: string): void {
+    if (!text) return;
+    this.content += text;
+    this.handlers.onToken?.(text);
+    this.addMessageEvent('content', { text });
+  }
+
+  private showToolCall(id: string, name: string, args: string): void {
+    const call = {
+      id,
+      type: 'function',
+      function: { name, arguments: args },
+      index: this.toolCallCount,
+    };
+    this.toolCallCount += 1;
+    this.toolNames.set(id, name);
+    this.handlers.onEvent?.({ type: 'tool_call', value: call });
+    this.addMessageEvent('tool_call', { tool_call_id: id, tool_call_index: call.index });
   }
 
   private addMessageEvent(type: MessageEvent['type'], payload: MessageEvent['payload']): void {
