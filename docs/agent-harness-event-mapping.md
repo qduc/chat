@@ -5,8 +5,39 @@ on the harness: streaming requests reply with SSE, `stream: false` with one JSON
 (`toolsStreaming.js`, `toolsJson.js`) and the `AGENT_HARNESS_TOOL_LOOP` flag are gone.
 
 The harness is `@qduc/agent-core`, developed in qduc/agent-runtime (`packages/core/`) and installed
-from npm at an exact version (`0.2.0-alpha.1`) in `backend/package.json` and `electron/package.json`.
+from npm at an exact version (`0.3.0-alpha.4`) in `backend/package.json` and `electron/package.json`.
 To pick up a harness change, publish a new version from agent-runtime and bump both pins.
+
+### Why two pins
+
+The Electron release workflow copies `backend/` into `electron/backend/` **without** `node_modules`
+and installs `electron/package-lock.json` on its own. The packaged app therefore resolves
+`@qduc/agent-core` from `electron/node_modules`, and the backend lockfile has no say. Keep the two
+pins identical; they have drifted before (Electron sat on `0.2.0-alpha.1`).
+
+### Verifying the pins
+
+```bash
+# 1. Both manifests and lockfiles agree
+grep -h '"@qduc/agent-core"' backend/package.json electron/package.json
+grep -A1 'node_modules/@qduc/agent-core"' backend/package-lock.json electron/package-lock.json
+
+# 2. Clean installs from each lockfile resolve it (package.json is not in the exports map, read the file)
+for d in backend electron; do
+  t=$(mktemp -d); cp $d/package.json $d/package-lock.json $t/
+  (cd $t && npm ci --ignore-scripts >/dev/null && grep '"version"' node_modules/@qduc/agent-core/package.json)
+done
+
+# 3. Backend checks against the locked install
+./dev.sh exec backend npm run typecheck
+./dev.sh test:backend
+./dev.sh exec backend npm run test:provider-replay
+```
+
+If you install outside Docker with `--ignore-scripts`, run `npm rebuild better-sqlite3` before the
+tests or every DB-backed suite fails with a missing `better_sqlite3.node`.
+For the packaged app, check the bundled copy: `<app>/resources/app.asar` (or `app/`) must contain
+`node_modules/@qduc/agent-core/package.json` at the pinned version.
 
 ## Pieces
 
