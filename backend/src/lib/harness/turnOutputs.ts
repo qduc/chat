@@ -8,6 +8,7 @@
  *   (`stream: false`): the final assistant message plus `tool_events`, the
  *   shape the frontend's non-streaming handler reads.
  */
+import type { UpstreamFailureInfo } from './providerModel.ts';
 import { addConversationMetadata } from '../responseUtils.js';
 import { createChatCompletionChunk, writeAndFlush, writeSseEvent } from '../streamUtils.js';
 import { emitConversationMetadata, streamDeltaEvent, streamDone } from '../toolOrchestrationUtils.js';
@@ -26,6 +27,8 @@ export type ToolOutputEvent = { readonly tool_call_id: string; readonly name?: s
 
 export interface TurnOutput {
   readonly writableEnded: boolean;
+  /** The turn is about to run and the user's message is saved. Optional; only the wire output uses it. */
+  begin?(): void;
   /** One chat.completion delta: content, reasoning, tool calls, details or images. */
   chunk(delta: Record<string, unknown>): void;
   /** Text ChatForge adds itself (loop cap, error), shown as assistant text. */
@@ -42,6 +45,8 @@ export interface TurnOutput {
 
 export type SseResponse = {
   readonly writableEnded: boolean;
+  on?(event: 'close', listener: () => void): unknown;
+  off?(event: 'close', listener: () => void): unknown;
   write(chunk: string): unknown;
   end(): unknown;
   flush?(): void;
@@ -51,6 +56,8 @@ export class SseTurnOutput implements TurnOutput {
   private readonly res: SseResponse;
   private readonly model: string;
   private readonly completionId: string;
+  private finishReason: string | null = null;
+  private started = false;
 
   constructor(res: SseResponse, model: string, completionId: string) {
     this.res = res;
@@ -63,7 +70,10 @@ export class SseTurnOutput implements TurnOutput {
   }
 
   chunk(delta: Record<string, unknown>): void {
-    writeAndFlush(this.res, `data: ${JSON.stringify(createChatCompletionChunk(this.completionId, this.model, delta))}\n\n`);
+    // The first chunk of an OpenAI stream names the role.
+    const withRole = this.started ? delta : { role: 'assistant', ...delta };
+    this.started = true;
+    writeAndFlush(this.res, `data: ${JSON.stringify(createChatCompletionChunk(this.completionId, this.model, withRole))}\n\n`);
   }
 
   notice(text: string): void {
@@ -81,6 +91,7 @@ export class SseTurnOutput implements TurnOutput {
   }
 
   responseCompleted(meta: ResponseMeta): void {
+    if (meta.finishReason) this.finishReason = meta.finishReason;
     if (!meta.usage && !meta.model && !meta.provider) return;
     writeAndFlush(
       this.res,
@@ -93,8 +104,10 @@ export class SseTurnOutput implements TurnOutput {
   }
 
   end(result: TurnResult, persistence: unknown): void {
-    if (result.kind === 'failed' && !this.res.writableEnded) {
-      const chunk = createChatCompletionChunk(this.completionId, this.model, {}, 'error');
+    if (!this.res.writableEnded && result.kind !== 'cancelled') {
+      // A finished reply closes with its finish reason, as an OpenAI stream does.
+      const reason = result.kind === 'failed' ? 'error' : this.finishReason || 'stop';
+      const chunk = createChatCompletionChunk(this.completionId, this.model, {}, reason);
       writeAndFlush(this.res, `data: ${JSON.stringify(chunk)}\n\n`);
     }
     this.abandon(persistence);
@@ -132,11 +145,18 @@ export class JsonTurnOutput implements TurnOutput {
   private readonly res: JsonResponse;
   private readonly model: string;
   private readonly completionId: string;
+  private readonly upstreamErrors: (() => UpstreamFailureInfo | null) | undefined;
 
-  constructor(res: JsonResponse, model: string, completionId: string) {
+  /**
+   * `upstreamErrors` selects the error contract of a request without tools: a failure the
+   * provider answered is `502 upstream_error` carrying what it said, and any other failure
+   * is `500 upstream_error`. Without it a failed turn is `500 tool_orchestration_error`.
+   */
+  constructor(res: JsonResponse, model: string, completionId: string, upstreamErrors?: () => UpstreamFailureInfo | null) {
     this.res = res;
     this.model = model;
     this.completionId = completionId;
+    this.upstreamErrors = upstreamErrors;
   }
 
   get writableEnded(): boolean {
@@ -207,6 +227,19 @@ export class JsonTurnOutput implements TurnOutput {
   }
 
   private fail(message: string): void {
+    if (this.upstreamErrors) {
+      const info = this.upstreamErrors();
+      if (info) {
+        this.res.status(502).json({
+          error: 'upstream_error',
+          message: info.message || 'Upstream provider returned an error response.',
+          upstream: { status: info.status, ...(info.message ? { message: info.message } : {}), body: info.body },
+        });
+      } else {
+        this.res.status(500).json({ error: 'upstream_error', message });
+      }
+      return;
+    }
     this.res.status(500).json({ error: { message, type: 'tool_orchestration_error' }, tool_events: this.toolEvents });
   }
 

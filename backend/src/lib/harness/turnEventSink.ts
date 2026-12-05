@@ -94,6 +94,7 @@ export class TurnEventSink {
   private readonly stepTextStart = new Map<number, number>();
   private lastFinishReason: string | null = null;
   private ended = false;
+  private disconnected = false;
 
   constructor(options: TurnEventSinkOptions) {
     this.persistence = options.persistence ?? null;
@@ -105,6 +106,16 @@ export class TurnEventSink {
     if (options.output) this.output = options.output;
     else if (options.res) this.output = new SseTurnOutput(options.res, this.model, this.completionId);
     else throw new Error('TurnEventSink needs a response or an output');
+  }
+
+  /** The client went away without asking to stop; a cancelled turn then persists as an error. */
+  markDisconnected(): void {
+    this.disconnected = true;
+  }
+
+  /** The turn is starting: lets the output announce itself. */
+  begin(): void {
+    this.output.begin?.();
   }
 
   get isEnded(): boolean {
@@ -134,10 +145,11 @@ export class TurnEventSink {
         // Portable usage loses ChatForge's fields (reasoning tokens, timings);
         // `model_response_completed` carries the full set. Fallback only.
         return;
+      // Only with engine recovery, which ChatForge doesn't configure (its transport retries; see `transportRetry`).
       case 'retrying':
-        return this.retryStatus({ attempt: event.attempt, maxRetries: event.maxRetries, delayMs: event.delayMs, error: event.error });
+        return this.engineRetry({ attempt: event.attempt, maxRetries: event.maxRetries, delayMs: event.delayMs, error: event.error });
       case 'model_retrying':
-        return this.retryStatus({ attempt: event.attempt, maxRetries: event.maxRetries, delayMs: event.delayMs });
+        return this.engineRetry({ attempt: event.attempt, maxRetries: event.maxRetries, delayMs: event.delayMs });
       case 'tool_called':
       case 'tool_start_requested':
         this.toolNames.set(event.callId, event.toolName);
@@ -285,8 +297,10 @@ export class TurnEventSink {
         recordFinalToPersistence(this.persistence, this.lastFinishReason ?? 'stop');
         break;
       case 'cancelled':
-        // Partial text is already checkpointed from the deltas.
-        recordFinalToPersistence(this.persistence, 'cancelled');
+        // Partial text is already checkpointed from the deltas. A client that vanished
+        // without asking to stop leaves an errored reply, so the UI offers to regenerate it.
+        if (this.disconnected && this.persistence?.persist) this.persistence.markError?.();
+        else recordFinalToPersistence(this.persistence, 'cancelled');
         break;
       case 'failed':
         this.notice(`[Error: ${result.error.message}]`);
@@ -311,19 +325,39 @@ export class TurnEventSink {
     if (this.persistence?.persist) this.persistence.addToolCalls?.(calls);
   }
 
-  private retryStatus(info: { attempt: number; maxRetries: number; delayMs: number; error?: ModelError }): void {
+  private engineRetry(info: { attempt: number; maxRetries: number; delayMs: number; error?: ModelError }): void {
+    this.transportRetry({
+      attempt: info.attempt,
+      maxRetries: info.maxRetries,
+      retryAfterMs: info.delayMs,
+      errorMessage: info.error?.message ?? null,
+      errorPreview: info.error?.message ?? null,
+    });
+  }
+
+  /** The transport retried an HTTP request (or fell back to full history): tell the client, live only. */
+  transportRetry(info: {
+    source?: string | null;
+    status?: number | null;
+    attempt?: number | null;
+    maxRetries?: number | null;
+    retryAfterMs?: number | null;
+    errorMessage?: string | null;
+    errorPreview?: string | null;
+  }): void {
+    if (this.ended) return;
     this.output.event({
       type: 'retry_status',
       value: {
-        source: 'provider',
+        source: info.source || 'provider',
         modelId: this.model,
         providerId: this.providerId,
-        status: null,
-        attempt: info.attempt,
-        maxRetries: info.maxRetries,
-        retryAfterMs: info.delayMs,
-        errorMessage: info.error?.message ?? null,
-        errorPreview: info.error?.message ?? null,
+        status: info.status ?? null,
+        attempt: info.attempt ?? null,
+        maxRetries: info.maxRetries ?? null,
+        retryAfterMs: info.retryAfterMs ?? null,
+        errorMessage: info.errorMessage || null,
+        errorPreview: info.errorPreview || null,
       },
     });
   }

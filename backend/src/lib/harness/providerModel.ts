@@ -89,6 +89,24 @@ export type ProviderModelOptions = {
    * continuation; the caller has checked it matches the history being sent.
    */
   readonly resumeFrom?: string | null;
+  /**
+   * Told of each HTTP retry ChatForge's transport makes. The transport owns these
+   * retries (the turn runs without `recovery`), and the engine ignores adapter
+   * `retrying` events, so the host hears about them here.
+   */
+  readonly onRetry?: (info: RetryInfo) => void;
+  /**
+   * A provider failure reads as the provider's own message, without the `Upstream API error (status):`
+   * prefix. A plain chat has always shown it that way.
+   */
+  readonly bareProviderErrors?: boolean;
+};
+
+/** What the provider answered when a request failed for good: the legacy JSON error payload is built from it. */
+export type UpstreamFailureInfo = {
+  readonly status: number;
+  readonly message: string | null;
+  readonly body: unknown;
 };
 
 const DEFAULT_IDLE_TIMEOUT_MS = 300_000;
@@ -122,6 +140,9 @@ export class ProviderModel implements Model {
   private resumeFrom: string | null;
   /** Full-history request behind each resumed request, to retry with if the provider refuses the id. */
   private readonly fullHistoryRequests = new WeakMap<ChatCompletionsBody, ChatCompletionsBody>();
+  private readonly onRetry: ((info: RetryInfo) => void) | undefined;
+  private failure: UpstreamFailureInfo | null = null;
+  private readonly bareProviderErrors: boolean;
 
   constructor(options: ProviderModelOptions) {
     this.provider = options.provider;
@@ -136,7 +157,20 @@ export class ProviderModel implements Model {
     this.userId = options.userId ?? null;
     this.streamUpstream = options.stream ?? true;
     this.resumeFrom = options.resumeFrom ?? null;
+    this.onRetry = options.onRetry;
+    this.bareProviderErrors = options.bareProviderErrors ?? false;
     this.capabilities = { continuity: this.supportsContinuation(), standardServiceTier: false, httpTransportDowngrade: false };
+  }
+
+  /** The last HTTP failure the provider answered with, if the turn ended on one. */
+  get upstreamFailureInfo(): UpstreamFailureInfo | null {
+    return this.failure;
+  }
+
+  /** A failed upstream answer, remembered for the reply and thrown as the turn's failure. */
+  private upstreamFailed(status: number, body: unknown): ModelFailure {
+    this.failure = { status, message: extractUpstreamMessage(body) || null, body };
+    return upstreamFailure(status, body, this.bareProviderErrors);
   }
 
   /** Whether `previous_response_id` continuation reaches the provider. */
@@ -237,7 +271,7 @@ export class ProviderModel implements Model {
     signal: AbortSignal,
     onDispatched?: () => void,
   ): AsyncGenerator<ModelEvent, ChunkAccumulator> {
-    let upstream = yield* this.send(body, signal, onDispatched);
+    let upstream = await this.send(body, signal, onDispatched);
 
     if (!upstream.ok && body.previous_response_id) {
       const errorBody = await readUpstreamErrorBody(upstream);
@@ -245,15 +279,24 @@ export class ProviderModel implements Model {
         // The provider no longer holds that response: retry with full history.
         // A resumed request kept it aside; otherwise it's already in the request
         // (the adapter trims it only when continuing).
+        this.onRetry?.({
+          source: 'previous_response_id',
+          status: upstream.status,
+          attempt: 1,
+          maxRetries: 1,
+          retryAfterMs: 0,
+          errorMessage: extractUpstreamMessage(errorBody) || 'Provider rejected cached conversation state',
+          errorPreview: extractUpstreamMessage(errorBody) || null,
+        });
         const fullHistory = this.fullHistoryRequests.get(body);
         const { previous_response_id: _dropped, ...selfContained } = fullHistory ?? body;
-        upstream = yield* this.send(selfContained as ChatCompletionsBody, signal);
+        upstream = await this.send(selfContained as ChatCompletionsBody, signal);
       } else {
-        throw upstreamFailure(upstream.status, errorBody);
+        throw this.upstreamFailed(upstream.status, errorBody);
       }
     }
 
-    if (!upstream.ok) throw upstreamFailure(upstream.status, await readUpstreamErrorBody(upstream));
+    if (!upstream.ok) throw this.upstreamFailed(upstream.status, await readUpstreamErrorBody(upstream));
 
     const accumulator = new ChunkAccumulator(this.provider);
     const contentType = String(upstream.headers?.get?.('content-type') ?? '');
@@ -272,59 +315,25 @@ export class ProviderModel implements Model {
     return accumulator;
   }
 
-  /** Dispatch through ChatForge's transport, surfacing its HTTP retries as `retrying` events. */
-  private async *send(
+  /** Dispatch through ChatForge's transport, which owns HTTP retries and reports each to the host. */
+  private async send(
     body: ChatCompletionsBody,
     signal: AbortSignal,
     onDispatched?: () => void,
-  ): AsyncGenerator<ModelEvent, UpstreamResponse> {
+  ): Promise<UpstreamResponse> {
     if (signal.aborted) throw cancelled(signal.reason);
-
-    const retries: ModelEvent[] = [];
-    let wake: (() => void) | null = null;
-    const onRetry = (info: RetryInfo = {}) => {
-      retries.push({
-        type: 'retrying',
-        attempt: info.attempt ?? retries.length + 1,
-        delayMs: info.retryAfterMs ?? 0,
-        error: {
-          kind: errorKindForStatus(info.status ?? undefined),
-          message: info.errorMessage || `Upstream returned ${info.status ?? 'an error'}`,
-          retryable: true,
-          ...(info.retryAfterMs != null ? { retryAfterMs: info.retryAfterMs } : {}),
-        },
-      });
-      wake?.();
-    };
-
     onDispatched?.();
-    let settled = false;
-    const pending = (createOpenAIRequest(this.config, body, {
-      provider: this.provider,
-      providerId: this.provider.providerId ?? undefined,
-      signal,
-      onRetry,
-    }) as Promise<UpstreamResponse>).finally(() => {
-      settled = true;
-      wake?.();
-    });
-    pending.catch(() => {});
-
-    while (!settled || retries.length > 0) {
-      const next = retries.shift();
-      if (next) {
-        yield next;
-        continue;
-      }
-      await new Promise<void>((resolve) => {
-        wake = resolve;
-      });
-      wake = null;
-    }
-
     try {
-      return await pending;
+      return (await createOpenAIRequest(this.config, body, {
+        provider: this.provider,
+        providerId: this.provider.providerId ?? undefined,
+        signal,
+        onRetry: (info: RetryInfo = {}) => this.onRetry?.(info),
+      })) as UpstreamResponse;
     } catch (error) {
+      // The transport gave up on an HTTP status: report the provider's own message, as for any upstream failure.
+      const response = (error as { response?: UpstreamResponse } | null)?.response;
+      if (response && response.ok === false) throw this.upstreamFailed(response.status, await readUpstreamErrorBody(response));
       throw toModelFailure(error, signal);
     }
   }
@@ -410,7 +419,9 @@ export class ChunkAccumulator {
       throw new ModelFailure({ kind: 'provider', message, retryable: false }, obj, 'model_behavior');
     }
 
-    if (!this.responseId && typeof obj.id === 'string' && obj.id) this.responseId = obj.id;
+    // The last id wins: a Responses stream names its stored response only in `response.completed`,
+    // after earlier chunks carry a synthetic one, and `previous_response_id` needs the real one.
+    if (typeof obj.id === 'string' && obj.id) this.responseId = obj.id;
     if (typeof obj.model === 'string') this.model = obj.model;
     if (typeof obj.provider === 'string') this.upstreamProvider = obj.provider;
     const usage = extractUsage(obj) as Record<string, unknown> | undefined;
@@ -597,11 +608,14 @@ type UpstreamResponse = {
   json(): Promise<unknown>;
 };
 
-type RetryInfo = {
+export type RetryInfo = {
+  source?: string | null;
   status?: number | null;
   attempt?: number | null;
+  maxRetries?: number | null;
   retryAfterMs?: number | null;
   errorMessage?: string | null;
+  errorPreview?: string | null;
 };
 
 function jsonResponseAsChunk(json: Record<string, unknown>): Record<string, unknown> {
@@ -658,9 +672,10 @@ function errorKindForStatus(status: number | undefined): ModelError['kind'] {
 
 const CONTEXT_OVERFLOW = /context(_| )length|context window|too many tokens|maximum context|prompt is too long/i;
 
-export function upstreamFailure(status: number, body: unknown): ModelFailure {
-  const detail = extractUpstreamMessage(body) || JSON.stringify(body);
-  const message = `Upstream API error (${status}): ${detail}`;
+export function upstreamFailure(status: number, body: unknown, bare = false): ModelFailure {
+  const extracted = extractUpstreamMessage(body);
+  const detail = extracted || JSON.stringify(body);
+  const message = bare && extracted ? extracted : `Upstream API error (${status}): ${detail}`;
   let kind = errorKindForStatus(status);
   if (kind === 'invalid_request' && CONTEXT_OVERFLOW.test(detail)) kind = 'context_overflow';
   return new ModelFailure(

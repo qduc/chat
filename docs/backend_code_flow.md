@@ -122,13 +122,9 @@ proxyOpenAIRequest(req, res)
   ├─ executeRequestHandler()
   │  ├─ Initialize SimplifiedPersistence
   │  ├─ Load conversation history (if applicable)
-  │  ├─ Select execution path based on flags:
-  │  │  ├─ Tools enabled → Tool orchestration
-  │  │  │  ├─ Streaming → handleToolsStreamingHarness()  (agent-core, SSE)
-  │  │  │  └─ JSON → handleToolsJsonHarness()  (agent-core, one JSON reply)
-  │  │  └─ No tools → Direct proxy
-  │  │     ├─ Streaming → handleRegularStreaming()
-  │  │     └─ JSON → Direct JSON response
+  │  ├─ Run the turn on agent-core (every request, with or without tools):
+  │  │  ├─ Streaming → handleTurnStreamingHarness()  (agent-core, SSE)
+  │  │  └─ JSON → handleTurnJsonHarness()  (agent-core, one JSON reply)
   │  ├─ Stream conversation metadata early
   │  ├─ Accumulate tool calls during streaming
   │  └─ Persist final message & tool calls
@@ -267,8 +263,8 @@ export const tools = Object.fromEntries(toolMap.entries());
 - Malformed tool-call JSON and throwing tools become error results the model can read
 
 #### 3. Streaming Handlers
-- `handleToolsStreamingHarness()` - Tool orchestration on `@qduc/agent-core`, replying with SSE (`harness/harnessToolsStreaming.ts`)
-- `handleToolsJsonHarness()` - The same turn, replying with one JSON body
+- `handleTurnStreamingHarness()` - Every agent turn, with or without tools, on `@qduc/agent-core`, replying with SSE (`harness/harnessTurn.ts`)
+- `handleTurnJsonHarness()` - The same turn, replying with one JSON body
 
 ---
 
@@ -369,30 +365,22 @@ The checkpoint system enables mid-stream recovery:
 
 ## 9. Streaming and Response Handling
 
-**Location**: `backend/src/lib/streamingHandler.js`
+**Location**: `backend/src/lib/harness/` (`harnessTurn.ts`, `turnEventSink.ts`, `turnOutputs.ts`)
 
-### Regular Streaming (`handleRegularStreaming`)
+The former plain-proxy handler (`streamingHandler.js`, which relayed upstream bytes while tapping them for
+persistence) is gone: every chat completion is an agent-core turn. See
+[agent-harness-event-mapping.md](agent-harness-event-mapping.md) for the event mapping, who owns retries and
+cancellation, and how a disconnect is treated.
 
-#### 1. Setup
-- Set SSE headers (`text/event-stream`)
-- Emit conversation metadata early
+#### Capture points (in `TurnEventSink`)
+- `finish_reason`, `reasoning_content`, `tool_calls`, `response_id` and `reasoning_tokens` come from the turn's events
+- `response_id` is the last id the provider's stream carried (a Responses stream names its stored response only at the end)
 
-#### 2. Data Processing
-- Parse SSE chunks from upstream
-- Pass through to client in real-time
-- Accumulate in persistence buffer
-
-#### 3. Capture Points
-- `finish_reason` - Tracked per chunk
-- `reasoning_content` - Captured from delta
-- `tool_calls` - Accumulated with index tracking
-- `response_id` - Captured from any chunk
-- `reasoning_tokens` - Captured from usage
-
-#### 4. Finalization
-- On stream end: Call `recordAssistantFinal()`
-- On stream error: Call `markError()`
-- On client disconnect: Mark error
+#### Finalization
+- Completed: `recordAssistantFinal()`; a cancelled or failed turn also drops the response id
+- Failed: the error text is appended and `markError()` is called
+- Explicit stop (`/v1/chat/completions/stop`): the partial reply is kept and finalized as `cancelled`
+- Client disconnect: a turn without tools is cancelled and its partial reply is marked as an error; a turn with tools keeps running
 
 ### Metadata Early Emission
 

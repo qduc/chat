@@ -22,7 +22,7 @@ export default [
   js.configs.recommended,
   ...compat.extends('eslint-config-prettier'),
   {
-    files: ['**/*.js'],
+    files: ['**/*.js', '**/*.mjs'],
     languageOptions: {
       ecmaVersion: 'latest',
       sourceType: 'module',

@@ -66,8 +66,8 @@ Notes:
 #### Modes Matrix
 | Tools Present | Client stream (`stream`) | Behavior Path | Iterations | Client Transport |
 |---------------|-------------------------|---------------|-----------|------------------|
-| No            | false                   | Plain proxy   | 1         | Single JSON body |
-| No            | true                    | Plain proxy   | 1         | SSE (delta chunks) |
+| No            | false                   | Agent turn, no tools | 1 | Single JSON body |
+| No            | true                    | Agent turn, no tools | 1 | SSE (delta chunks) |
 | Yes           | false                   | Tool orchestration (JSON) | 1..N | JSON (augmented) |
 | Yes           | true                    | Iterative tool streaming   | 1..N | SSE (content + tool events) |
 
@@ -80,8 +80,8 @@ Events follow the OpenAI format (`data: <json>` terminated by a blank line) with
 Additional event payload shapes:
 ```
 // Conversation metadata event (persistence enabled)
-// Emitted once per response: plain proxy sends it before the first delta,
-// tool orchestration emits it after the final chunk and before [DONE].
+// Emitted at the start of the response (so the client learns the conversation id early)
+// and again after the final chunk, before [DONE].
 { "_conversation": { "id":"...", "assistant_message_id": "...", ... } }
 
 // Standard delta chunk (OpenAI-compatible)
@@ -209,7 +209,7 @@ data: {"_conversation":{"id":"uuid","assistant_message_id":"msg_asst_456"}}
 data: [DONE]
 ```
 
-Plain (no tools) streams the `_conversation` frame first so the client learns the conversation id before deltas arrive.
+Every streamed turn, with or without tools, sends the `_conversation` frame first so the client learns the conversation id before deltas arrive, and again before `[DONE]`.
 
 #### Error Responses
 Format mirrors OpenAI:
@@ -230,7 +230,7 @@ Endpoint is not strictly idempotent (new conversation creation, title generation
 #### Stability Guarantees
 - Unknown new fields will be additive.
 - `tool_events` list ordering is preserved.
-- Streaming order: plain proxy => `_conversation` (if any) -> content deltas -> final empty delta -> `[DONE]`; tool streaming => content deltas -> buffered `tool_calls` -> `tool_output` events -> final empty delta -> `_conversation` -> `[DONE]`.
+- Streaming order (all turns): `_conversation` -> content deltas (the first delta carries `role: "assistant"`) -> buffered `tool_calls` -> `tool_output` events -> usage -> final empty delta carrying `finish_reason` -> `_conversation` -> `[DONE]`. A failed turn appends the error text as content and finishes with `finish_reason: "error"`.
 
 #### Field Removal / Stripping Summary
 Before the upstream call the server removes: `conversation_id`, `branch_id`, `provider_id`, `provider`, `system_prompt`, `active_system_prompt_id`, `streamingEnabled`, `toolsEnabled`, `researchMode`, `providerStream`, `provider_stream`, `client_request_id`, `custom_request_params_id`, `custom_request_params`, and (for Chat Completions) `previous_response_id`. When the Responses API adapter is active, `previous_response_id` is forwarded.
@@ -248,6 +248,15 @@ Legacy clients that send their own leading `system` message continue to work; su
 Server logs capture upstream requests and responses (with truncated previews), tool call arguments, tool outputs (truncated), iteration counts, and persistence actions. System prompt bodies are excluded from logs for privacy.
 
 #### Stream Abort Endpoint
+
+#### Opt-in `agent-wire` v2 reply
+
+Send `x-agent-wire: 2` on a streaming request (with a saved conversation) to receive the same turn as
+`@qduc/agent-wire` v2 envelopes instead of chat.completion chunks. Unnamed SSE frames are envelopes
+(`accepted` frames carry `id: <seq>`; `live` frames have none); `event: chatforge-conversation` frames carry
+the `_conversation` metadata. Errors: `400 unsupported_wire_version` (other versions, or `stream: false`),
+`400 wire_requires_persistence`. Response header `x-agent-wire: 2`. Semantics, the accepted/live split and
+known gaps: [agent-harness-event-mapping.md](agent-harness-event-mapping.md#agent-wire-v2-pilot).
 
 ### POST /v1/chat/completions/stop
 Aborts an in-progress streaming request.
