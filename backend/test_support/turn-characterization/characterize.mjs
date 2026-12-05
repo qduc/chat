@@ -24,7 +24,7 @@ const provLog = () => fs.existsSync(`${DIR}/provider.log`) ? fs.readFileSync(`${
 async function readSse(res, { abortAfterMs, onEvent } = {}) {
   const events = []; const dec = new TextDecoder(); let buf = ''; const t0 = Date.now();
   const reader = res.body.getReader(); let pending = null;
-  outer: while (true) {
+  while (true) {
     if (abortAfterMs && Date.now() - t0 > abortAfterMs) break;
     pending = pending || reader.read();
     const r = await Promise.race([pending, new Promise((res2) => setTimeout(() => res2({ idle: true }), 100))]);
