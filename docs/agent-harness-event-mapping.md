@@ -16,7 +16,7 @@ The Electron release workflow copies `backend/` into `electron/backend/` **witho
 and installs `electron/package-lock.json` on its own. The packaged app therefore resolves
 `@qduc/agent-core` from `electron/node_modules`, and the backend lockfile has no say. Keep the two
 pins identical; they have drifted before (Electron sat on `0.2.0-alpha.1`). The same holds for
-`@qduc/agent-wire` (`0.2.3` on the pilot branch, `0.2.4` on the live-text branch, in `backend`, `frontend` and `electron`): `harnessTurn.ts` imports it, so a packaged app
+`@qduc/agent-wire` (`0.2.4` on the live-text branch, `0.2.3` on the pilot branch below it, in `backend`, `frontend` and `electron`): `harnessTurn.ts` imports it, so a packaged app
 without it would not start.
 
 ### Verifying the pins
@@ -218,8 +218,8 @@ reason and provider names have no change in v2 `0.2.3` that fits; they reach the
    ~3 s or 500 characters and a draft's `seq` never changes, so it cannot honestly accept deltas.
    `agent-runtime` branch `wire/live-text-delta` (0.2.4) adds `text_delta` to the live allowlist, like
    `reasoning_delta`: payload `{turnId, delta}` plus optional `messageId`/`modelStep`, no cursor, superseded
-   by the accepted message. **Not published**: this branch pins 0.2.4 in the manifests and cannot install from
-   a clean lockfile until it is.
+   by the accepted message. Merged in `agent-runtime` PR #22 and published as `@qduc/agent-wire@0.2.4` (with
+   npm provenance); the three lockfiles resolve it from the registry.
 2. **Interleaving** is restored live, because live text and live tool calls share one connection order. The accepted
    batch still carries no text offsets, so a reload relies on the saved interleaving, as before.
 3. **No change for usage, cost or finish reason** that the chat UI uses per message.
@@ -272,8 +272,9 @@ streaming" all pass. This change touches no shared contract and no Term2 code, s
 check rather than a new proof. Note the Term2 browser itself reads `direct-wire-v2`; its server still emits
 `agent-wire-v2` for external consumers, which ChatForge now is in its own right.
 
-Live text (branch `phase3-live-text`, `agent-wire` 0.2.4 built and packed locally from `agent-runtime`
-`b692ab7`, not published): backend `wireTurn.test.js` also checks that the live text joins to the accepted
+Live text (branch `phase3-live-text`, `agent-wire` 0.2.4: packed locally from `agent-runtime` `b692ab7` for
+the browser and Term2 runs, then published from `main` with the same shasum; the unit suites below were re-run
+against the registry install): backend `wireTurn.test.js` also checks that the live text joins to the accepted
 text, carries its `messageId`, follows the live tool call, and is never an accepted change; the consumer
 has 18 tests including a contradicting accepted text, another message id, an accepted-only producer and no
 duplicated tool call. Browser journey on the production build, tool turn with a ~16 s reply: the page showed
