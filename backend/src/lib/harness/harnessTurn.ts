@@ -26,6 +26,8 @@ import { TurnEventSink } from './turnEventSink.ts';
 import type { SinkPersistence } from './turnEventSink.ts';
 import { JsonTurnOutput, SseTurnOutput } from './turnOutputs.ts';
 import type { JsonResponse, SseResponse, TurnOutput } from './turnOutputs.ts';
+import { createCommitReader } from './wireCommit.ts';
+import { WireTurnOutput } from './wireTurnOutput.ts';
 import { REASONING_EFFORTS as REASONING_EFFORT_VALUES, normalizeReasoningEffort } from '../reasoningEffort.js';
 
 const DEFAULT_MAX_ITERATIONS = 10;
@@ -140,9 +142,47 @@ export async function handleTurnJsonHarness(args: HarnessTurnJsonArgs): Promise<
   );
 }
 
+/**
+ * Streaming reply as `agent-wire` v2 envelopes (opt-in via the `x-agent-wire: 2` header). Needs a
+ * saved conversation: the wire session is the conversation id and cursors are saved message seqs.
+ * Disconnect policy matches the SSE path.
+ */
+export async function handleTurnWireHarness(args: HarnessTurnStreamingArgs): Promise<void> {
+  const { persistence, userId } = args;
+  const conversationId = persistence?.persist ? persistence.conversationId : null;
+  const assistantSeq = (persistence as { assistantSeq?: number | null } | null | undefined)?.assistantSeq;
+  if (!persistence || !conversationId || !userId || typeof assistantSeq !== 'number') {
+    (args.res as unknown as { status(code: number): { json(body: unknown): unknown } })
+      .status(400)
+      .json({ error: 'wire_requires_persistence', message: 'agent-wire output needs a saved conversation' });
+    return;
+  }
+  // Before setupStreamingHeaders: it flushes the headers.
+  args.res.setHeader?.('x-agent-wire', '2');
+  setupStreamingHeaders(args.res);
+  return runTurn(
+    args,
+    (_model, _completionId, _failure, turnId) =>
+      new WireTurnOutput({
+        res: args.res,
+        sessionId: conversationId,
+        turnId,
+        assistantSeq,
+        readCommit: createCommitReader(conversationId, userId),
+        persistence,
+      }),
+    { cancelOnDisconnect: !requestsTools(args.body) },
+  );
+}
+
 async function runTurn<Res>(
   { body, bodyIn, config, req, res, persistence = null, provider = null, userId = null, abortContext = null }: TurnArgs<Res>,
-  createOutput: (model: string, completionId: string, upstreamFailure: () => UpstreamFailureInfo | null) => TurnOutput,
+  createOutput: (
+    model: string,
+    completionId: string,
+    upstreamFailure: () => UpstreamFailureInfo | null,
+    turnId: TurnId,
+  ) => TurnOutput,
   { cancelOnDisconnect = false }: { readonly cancelOnDisconnect?: boolean } = {},
 ): Promise<void> {
   const signal = abortContext?.signal ?? null;
@@ -150,11 +190,13 @@ async function runTurn<Res>(
   const modelId = body.model || config.defaultModel || '';
   const completionId = bodyIn?.id || `chatcmpl-${Date.now()}`;
 
+  const turnId = randomUUID() as TurnId;
+
   // Set once the model exists; the reply reads what the provider said when a turn fails.
   let upstreamFailure: () => UpstreamFailureInfo | null = () => null;
 
   const sink = new TurnEventSink({
-    output: createOutput(modelId, completionId, () => upstreamFailure()),
+    output: createOutput(modelId, completionId, () => upstreamFailure(), turnId),
     persistence,
     model: modelId,
     completionId,
@@ -190,7 +232,6 @@ async function runTurn<Res>(
     upstreamFailure = () => model.upstreamFailureInfo;
     const toolContext: ChatForgeToolContext = { userId };
     const tools = createToolRegistry(enabledToolNames(body));
-    const turnId = randomUUID() as TurnId;
     const maxIterations = userId ? getUserMaxToolIterations(userId) : DEFAULT_MAX_ITERATIONS;
     const reasoning = reasoningEffort(body.reasoning_effort);
 
@@ -228,6 +269,7 @@ async function runTurn<Res>(
     return;
   }
 
+  sink.begin();
   const handle = startTurn(spec, deps);
   logger.info({
     msg: 'harness:turn_started',

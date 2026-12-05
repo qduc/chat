@@ -3,6 +3,12 @@
  */
 
 import { httpClient, HttpError } from '../http';
+import {
+  WIRE_HEADER,
+  WIRE_VERSION,
+  handleWireStreamingResponse,
+  isWireEnabled,
+} from './wire-stream';
 import { getToken, waitForAuthReady } from '../storage';
 import { APIError } from '../streaming';
 import { resolveApiBase } from '../urlUtils';
@@ -157,9 +163,12 @@ export const chat = {
 
     try {
       // Always use SSE for real-time tool updates, even when streaming is disabled
+      // Opt-in agent-wire v2 reply (see wire-stream.ts); otherwise the legacy SSE chunks.
+      const wire = isWireEnabled();
       const requestHeaders = {
         Accept: 'text/event-stream',
         ...(requestId ? { 'x-client-request-id': requestId } : {}),
+        ...(wire ? { [WIRE_HEADER]: WIRE_VERSION } : {}),
       };
 
       const httpResponse = await httpClient.post(`${apiBase}/v1/chat/completions`, bodyObj, {
@@ -198,6 +207,13 @@ export const chat = {
         });
       }
 
+      if (wire) {
+        return (await handleWireStreamingResponse(responseData as Response, {
+          onToken,
+          onEvent,
+          expectedSessionId: (options as ChatOptionsExtended).conversationId ?? null,
+        })) as ChatResponse;
+      }
       // Always handle as streaming response since backend always returns SSE
       return handleStreamingResponse(responseData as Response, onToken, onEvent);
     } catch (error) {

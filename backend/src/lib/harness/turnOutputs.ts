@@ -27,6 +27,8 @@ export type ToolOutputEvent = { readonly tool_call_id: string; readonly name?: s
 
 export interface TurnOutput {
   readonly writableEnded: boolean;
+  /** The turn is about to run and the user's message is saved. Optional; only the wire output uses it. */
+  begin?(): void;
   /** One chat.completion delta: content, reasoning, tool calls, details or images. */
   chunk(delta: Record<string, unknown>): void;
   /** Text ChatForge adds itself (loop cap, error), shown as assistant text. */

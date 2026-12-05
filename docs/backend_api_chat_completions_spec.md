@@ -249,6 +249,15 @@ Server logs capture upstream requests and responses (with truncated previews), t
 
 #### Stream Abort Endpoint
 
+#### Opt-in `agent-wire` v2 reply
+
+Send `x-agent-wire: 2` on a streaming request (with a saved conversation) to receive the same turn as
+`@qduc/agent-wire` v2 envelopes instead of chat.completion chunks. Unnamed SSE frames are envelopes
+(`accepted` frames carry `id: <seq>`; `live` frames have none); `event: chatforge-conversation` frames carry
+the `_conversation` metadata. Errors: `400 unsupported_wire_version` (other versions, or `stream: false`),
+`400 wire_requires_persistence`. Response header `x-agent-wire: 2`. Semantics, the accepted/live split and
+known gaps: [agent-harness-event-mapping.md](agent-harness-event-mapping.md#agent-wire-v2-pilot).
+
 ### POST /v1/chat/completions/stop
 Aborts an in-progress streaming request.
 

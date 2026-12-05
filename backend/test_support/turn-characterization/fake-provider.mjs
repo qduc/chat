@@ -22,7 +22,7 @@ http.createServer((req, res) => {
     let closed = false; res.on('close', () => { closed = true; log({ id, ev: 'closed', mode }); });
     if (mode === 'fail500') { res.statusCode = 500; res.setHeader('content-type', 'application/json'); return res.end(JSON.stringify({ error: { message: 'scripted upstream failure', type: 'server_error' } })); }
     if (mode === 'fail400') { res.statusCode = 400; res.setHeader('content-type', 'application/json'); return res.end(JSON.stringify({ error: { message: 'scripted bad request', type: 'invalid_request_error' } })); }
-    const wantsTool = (body.tools || []).some((t) => t.function?.name === 'journal') && last.role !== 'tool' && mode === 'tool';
+    const wantsTool = (body.tools || []).some((t) => t.function?.name === 'journal') && last.role !== 'tool' && (mode === 'tool' || mode === 'toolslow');
     if (!body.stream) {
       res.setHeader('content-type', 'application/json');
       const message = wantsTool
@@ -36,8 +36,9 @@ http.createServer((req, res) => {
       sse(res, chunk({ tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'journal', arguments: JSON.stringify({ mode: 'write', name: 'fake-model', content: 'char-entry' }) } }] }));
       sse(res, chunk({}, 'tool_calls')); sse(res, usage); res.write('data: [DONE]\n\n'); return res.end();
     }
-    const words = mode === 'slow' ? Array.from({ length: 80 }, (_, i) => `w${i}`) : mode === 'cut' ? ['CUT_A', 'CUT_B', 'CUT_C'] : last.role === 'tool' ? ['TOOL_DONE'] : ['PLAIN_REPLY', 'one', 'two', 'three'];
-    for (const w of words) { if (closed) return; sse(res, chunk({ content: w + ' ' })); await new Promise((r) => setTimeout(r, mode === 'slow' ? 200 : 10)); }
+    const slowWords = Array.from({ length: 80 }, (_, i) => `w${i}`);
+    const words = mode === 'toolslow' && last.role === 'tool' ? slowWords : mode === 'slow' ? Array.from({ length: 80 }, (_, i) => `w${i}`) : mode === 'cut' ? ['CUT_A', 'CUT_B', 'CUT_C'] : last.role === 'tool' ? ['TOOL_DONE'] : ['PLAIN_REPLY', 'one', 'two', 'three'];
+    for (const w of words) { if (closed) return; sse(res, chunk({ content: w + ' ' })); await new Promise((r) => setTimeout(r, mode === 'slow' || mode === 'toolslow' ? 200 : 10)); }
     if (mode === 'cut') { await new Promise((r) => setTimeout(r, 50)); log({ id, ev: 'destroy' }); return res.destroy(); }
     sse(res, chunk({}, 'stop')); sse(res, usage); res.write('data: [DONE]\n\n'); res.end();
   });

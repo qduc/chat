@@ -15,7 +15,9 @@ To pick up a harness change, publish a new version from agent-runtime and bump b
 The Electron release workflow copies `backend/` into `electron/backend/` **without** `node_modules`
 and installs `electron/package-lock.json` on its own. The packaged app therefore resolves
 `@qduc/agent-core` from `electron/node_modules`, and the backend lockfile has no say. Keep the two
-pins identical; they have drifted before (Electron sat on `0.2.0-alpha.1`).
+pins identical; they have drifted before (Electron sat on `0.2.0-alpha.1`). The same holds for
+`@qduc/agent-wire` (`0.2.3`, in `backend`, `frontend` and `electron`): `harnessTurn.ts` imports it, so a packaged app
+without it would not start.
 
 ### Verifying the pins
 
@@ -52,6 +54,7 @@ For the packaged app, check the bundled copy: `<app>/resources/app.asar` (or `ap
 | `harness/tools.ts` | `toHarnessTool`, `createToolRegistry`; app context is `{ userId }` |
 | `harness/turnEventSink.ts` | `TurnEvent` → persistence, and client output through a `TurnOutput` |
 | `harness/turnOutputs.ts` | Reply formats: `SseTurnOutput` (what the legacy streaming loop sent), `JsonTurnOutput` (one body) |
+| `harness/wireTurnOutput.ts`, `harness/wireCommit.ts` | Opt-in `agent-wire` v2 reply, and the read-back of committed rows it takes its cursors from (see "agent-wire v2 pilot") |
 
 ## Request routing
 
@@ -129,6 +132,102 @@ Changed on purpose, for plain chats:
 Changed for chats with tools: `retry_status` now reaches the client, a retried 5xx reads `Upstream API error
 (500): <provider message>` instead of embedding the raw JSON body, and the same `finish_reason` and `role`
 fields appear.
+
+## agent-wire v2 pilot
+
+ChatForge is the second consumer of `@qduc/agent-wire` (exact `0.2.3`, backend and frontend), next to
+Term2. A request with the header `x-agent-wire: 2` gets the same turn answered as wire v2 envelopes
+instead of chat.completion chunks. It is opt-in and versioned: any other value, or a non-streaming
+request, is a `400 unsupported_wire_version` before anything is saved, never an answer in another
+format. A wire reply needs a saved conversation (`400 wire_requires_persistence` otherwise): the wire
+session is the conversation id and the cursors are saved message seqs. The default output is unchanged.
+
+The browser switch is `?wire=1` in the page URL or `localStorage['chatforge.wire'] = '1'`
+(`frontend/lib/api/wire-stream.ts`). Wire on does not fall back to the legacy reader: a broken wire
+reply is an error, and the user reloads to see what was saved.
+
+### What "accepted" means here
+
+An accepted envelope says: **ChatForge's database already holds this**. `WireTurnOutput` never counts
+a cursor; it reads the rows back (`wireCommit.ts`, joined to `conversations` on `user_id`) and uses
+
+- `seq`: the conversation's highest committed message seq after that write,
+- `occurredAt`: that row's saved `updated_at`, as ISO-8601,
+- message ids: what the messages API returns (`client_message_id`, else the row id),
+- `id:` of the SSE frame: the same `seq`.
+
+A ChatForge turn has two accepted boundaries:
+
+| Boundary | Emitted | Changes (one atomic batch) |
+| --- | --- | --- |
+| User message | at turn start, after `persistence.initialize` saved it | `message` (user) |
+| Turn commit | at `turn_ended`, after `recordAssistantFinal` / `markError` wrote the rows | `tool_called` per call, `message` (assistant), `message` (tool) per result |
+
+The commit is one boundary because ChatForge saves a turn's tool calls, tool results and final
+assistant text together, at the end (`persistToolCallsAndOutputs`). Its `seq` identifies the cut; the
+individual row seqs inside it are not published. A failed turn still commits the assistant message
+(`isError: true`, status `error`); a cancelled one commits what was saved; an `error` is never an
+accepted change.
+
+The assistant draft row that exists while a turn streams is **not** an accepted fact: it is not
+announced, and a reload during the turn shows it exactly as today. Cursors only move forward; the
+output refuses to write a boundary at or below the last one.
+
+### Live versus recoverable
+
+| Progress | Wire form | After a reload |
+| --- | --- | --- |
+| Reasoning text while streaming | live `reasoning_delta` | gone (raw reasoning is not history; option B in `agent-wire` v2.md) |
+| A model response's tool calls | live `tool_call_streaming_delta` (complete calls, not partial arguments) | the accepted `tool_called` |
+| A tool finishing | live `tool_progress` (`finished`) | the accepted tool `message` |
+| Transport retry | live `retry` | gone |
+| Failure | live `error` + `turn_failed` | the accepted assistant `message` with `isError` |
+| Answer text | **none while streaming** (see gap 1) | the accepted assistant `message` |
+| Tool calls, tool results, final text | accepted batch | saved once |
+
+Live envelopes carry no `seq`, `occurredAt` or SSE `id`, and are never saved. The producer validates
+every envelope with the shared parser before writing it and logs `wire:envelope_rejected` instead of
+sending one the parser would refuse.
+
+### ChatForge-only, outside the wire
+
+Conversation metadata (title, model, branch, `user_message_id`, `assistant_message_id`) is not a wire
+fact. It is sent as a separate SSE event named `chatforge-conversation` (at turn start, when the title
+arrives, and at the end), which the consumer reads first to pin the session. Usage, cost, finish
+reason and provider names have no change in v2 `0.2.3` that fits; they reach the UI on reload.
+
+### Consumer rules (`WireTurnConsumer`)
+
+- Every unnamed frame goes through `parseAgentEventEnvelopeV2(value, sessionId)`, with the session
+  pinned to the conversation id (the requested one, else the first `chatforge-conversation`).
+  A malformed envelope, one for another session, or one before the session is known throws.
+- An accepted boundary at or below the last applied `seq` is ignored whole. Every change of a boundary is
+  resolved before any is applied, and one the UI cannot show throws, so a boundary applies completely
+  or not at all, and an unmapped fact is not mistaken for an empty boundary.
+- Wire changes become the same `onToken` / `onEvent` calls the SSE reader makes, so the existing chat
+  state is fed unchanged.
+- A stream that ends before the assistant message was accepted throws ("reload to see what was saved").
+
+### Gaps found
+
+1. **No live form for answer text.** In v2 `text_delta` is accepted-only (it needs a cursor per delta),
+   and the live allowlist has no text change. Term2 can accept every delta because it journals each one.
+   ChatForge checkpoints a draft every ~3 s or 500 characters, and a draft's `seq` never changes, so it
+   cannot honestly accept deltas. Result: in wire mode answer text appears when the turn is accepted,
+   not as it streams. Streaming text needs either a live `text_delta` in `agent-wire` (a shared contract
+   change that Term2 would have to re-verify) or ChatForge journaling deltas. Neither is done here.
+2. **Interleaving is lost live.** Wire carries no text offsets, so a live turn shows tool calls before the
+   text; a reload restores the saved interleaving.
+3. **No change for usage, cost or finish reason** that the chat UI uses per message.
+4. **Tool calls and results commit at the end** (a persistence property, not a wire one), so an accepted
+   `tool_called` arrives with its result rather than when the call starts. Live frames cover the gap.
+5. Regenerate, edit and branching are not part of the pilot.
+
+### Disconnect
+
+The wire reply keeps each path's existing policy: a plain turn is cancelled and saved as `error`
+when the client goes away; a turn with tools keeps running, its commit lands in the database, and a
+reload recovers it. No wire envelope is promised to a client that left.
 
 ## Verifying a turn ran through core
 

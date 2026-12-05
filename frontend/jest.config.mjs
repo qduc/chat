@@ -20,4 +20,15 @@ const config = {
 };
 
 // createJestConfig is exported this way to ensure that next/jest can load the Next.js config which is async
-export default createJestConfig(config);
+// next/jest prepends its own node_modules ignore patterns, so a package that ships ESM only
+// (@qduc/agent-wire) has to be let through after the config is resolved.
+const resolveConfig = async () => {
+  const resolved = await createJestConfig(config)();
+  resolved.transformIgnorePatterns = [
+    ...resolved.transformIgnorePatterns.filter((pattern) => !pattern.includes('node_modules')),
+    '/node_modules/(?!(@qduc/agent-wire)/)',
+  ];
+  return resolved;
+};
+
+export default resolveConfig;

@@ -1,6 +1,6 @@
 import { config } from '../env.js';
 import { generateOpenAIToolSpecs, generateToolSpecs } from './tools.js';
-import { handleTurnJsonHarness, handleTurnStreamingHarness } from './harness/harnessTurn.ts';
+import { handleTurnJsonHarness, handleTurnStreamingHarness, handleTurnWireHarness } from './harness/harnessTurn.ts';
 import { createProvider } from './providers/index.js';
 import { writeAndFlush } from './streamUtils.js';
 import { getConversationMetadata } from './responseUtils.js';
@@ -401,6 +401,7 @@ async function handleRequest(context, req, res) {
   // Every chat completion is a host-managed agent turn, with or without tools: agent-core
   // runs it and replies as SSE or one JSON body. There is no second loop (see docs/agent-harness-event-mapping.md).
   const args = { body, bodyIn, config, res, req, persistence, provider, userId, abortContext };
+  if (req.header('x-agent-wire') !== undefined) return handleTurnWireHarness(args);
   return flags.streamToFrontend ? handleTurnStreamingHarness(args) : handleTurnJsonHarness(args);
 }
 
@@ -415,7 +416,9 @@ async function executeRequestHandler(context, req, res) {
     if (!res.writableEnded && res.headersSent) {
       const conversationMeta = getConversationMetadata(persistence);
       if (conversationMeta) {
-        writeAndFlush(res, `data: ${JSON.stringify(conversationMeta)}\n\n`);
+        // A wire reply carries only wire envelopes as unnamed events; ChatForge metadata is named.
+        const eventName = req.header('x-agent-wire') !== undefined ? 'event: chatforge-conversation\n' : '';
+        writeAndFlush(res, `${eventName}data: ${JSON.stringify(conversationMeta)}\n\n`);
       }
     }
   };
@@ -434,6 +437,15 @@ async function executeRequestHandler(context, req, res) {
   const errorStateValidation = validateConversationErrorState({ context });
   if (errorStateValidation) {
     return res.status(errorStateValidation.status).json(errorStateValidation.payload);
+  }
+
+  // Opt-in agent-wire output. Refuse an unknown version before anything is saved, never answer in another format.
+  const wireVersion = req.header('x-agent-wire');
+  if (wireVersion !== undefined && (wireVersion !== '2' || !context.flags.streamToFrontend)) {
+    return res.status(400).json({
+      error: 'unsupported_wire_version',
+      message: 'x-agent-wire supports version 2 on streaming requests only',
+    });
   }
 
   const initResult = await persistence.initialize({

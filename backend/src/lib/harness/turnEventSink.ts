@@ -113,6 +113,11 @@ export class TurnEventSink {
     this.disconnected = true;
   }
 
+  /** The turn is starting: lets the output announce itself. */
+  begin(): void {
+    this.output.begin?.();
+  }
+
   get isEnded(): boolean {
     return this.ended;
   }
