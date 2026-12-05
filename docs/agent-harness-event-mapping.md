@@ -223,6 +223,51 @@ reason and provider names have no change in v2 `0.2.3` that fits; they reach the
    `tool_called` arrives with its result rather than when the call starts. Live frames cover the gap.
 5. Regenerate, edit and branching are not part of the pilot.
 
+### Verification record (Phase 3)
+
+Tested revision: ChatForge `358e69d` (branch `phase3-agent-wire-pilot`, on `2790ba4`); Term2 `9934acdc3`
+(read-only, its web build is git-ignored output). Scripts: `backend/test_support/wire-journey/`.
+Provider: scripted (`fake-provider.mjs`), so the provider side is deterministic; the app, backend,
+persistence and browser are real.
+
+| Check | Result |
+| --- | --- |
+| Backend `npm test` / lint / typecheck | 104 suites, 1767 tests; clean |
+| Frontend jest / lint / tsc | 42 suites, 605 tests; clean |
+| Shared package | `@qduc/agent-wire@0.2.3`, integrity `sha512-hLzBWkwq…` identical in the registry, backend, frontend and Term2 lockfiles; also in `electron/package-lock.json` |
+| `wireTurn.test.js` (route level) | user boundary then one atomic batch; cursors equal saved `seq`; `id:` equals cursor; live frames have no cursor; raw reasoning absent from saved rows; each message accepted once and equal to the saved ids; wire and SSE of one script save the same rows; failed turn is live `error`+`turn_failed` plus an accepted `isError` message and never an accepted `error`; unknown version refused with nothing saved |
+| `wire-stream.test.ts` (consumer) | malformed envelope, wrong session (before and after the conversation event), other requested conversation, unmappable accepted change (nothing applied), duplicate and older boundary (applied once), cut stream, live-only never counts as accepted |
+
+Browser journey on the production build (Chromium, real sign-in, model selection, tool toggle), wire on:
+
+1. Tool chat: the UI shows the `journal` call and `TOOL_DONE` once. One `POST /v1/chat/completions` with
+   `x-agent-wire: 2`; response `x-agent-wire: 2`; 2 accepted + 2 live envelopes; **0** chat.completion chunks.
+   Accepted: `{seq 1: message:user}`, `{seq 3: tool_called, message:assistant, message:tool}`; live:
+   `tool_call_streaming_delta`, `tool_progress`.
+2. Plain chat: accepted `{seq 1: user}`, `{seq 2: assistant}`; `PLAIN_REPLY` shown.
+3. Reload and reopen the tool chat: `TOOL_DONE` once, tool row present; saved rows are
+   `user/final`, `assistant/final (1 tool call)`, `tool/success`: the same as the legacy control run.
+4. No page console errors; exactly one request per send, so no legacy fallback.
+
+The control run with wire off sent no header, got 5 chat.completion chunks per reply and no envelopes, and
+saved identical rows.
+
+Disconnect, wire on (`disconnect.mjs`):
+
+- Tool turn, client leaves after 3 s of a ~16 s reply: the database shows the user row and an
+  assistant draft (`streaming`) right after; 17 s later the assistant is `final` with the whole text
+  (`w0 … w79`) and the tool row is `success`. The upstream request ran to completion. A reload shows the
+  finished turn, which is the recovery path.
+- Plain turn, client leaves after 2 s: the assistant is `error` with the partial text (`w0 … w9`) within
+  1.5 s, and the provider logged the upstream closing.
+
+Term2, built web client (`pnpm build`, `scripts/build-web.mjs`, `test:web-browser transcript.flow.ts`, loopback
+model double): "first send creates the chat", "a turn with a tool call shows the same tool row and reply after a
+reload", "a tool waiting for approval shows the same prompt after a reload", and "a reload while a reply is
+streaming" all pass. This change touches no shared contract and no Term2 code, so those are a regression
+check rather than a new proof. Note the Term2 browser itself reads `direct-wire-v2`; its server still emits
+`agent-wire-v2` for external consumers, which ChatForge now is in its own right.
+
 ### Disconnect
 
 The wire reply keeps each path's existing policy: a plain turn is cancelled and saved as `error`
