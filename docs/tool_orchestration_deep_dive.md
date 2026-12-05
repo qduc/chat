@@ -39,7 +39,7 @@ Tool orchestration in ChatForge is an **iterative, server-side execution system*
 
 **File Locations:**
 - `backend/src/lib/toolOrchestrationUtils.js` - Core orchestration utilities
-- `backend/src/lib/harness/harnessToolsStreaming.ts` - Tool orchestration (streaming and JSON), on `@qduc/agent-core` (see [agent-harness-event-mapping.md](agent-harness-event-mapping.md))
+- `backend/src/lib/harness/harnessTurn.ts` - Tool orchestration (streaming and JSON), on `@qduc/agent-core` (see [agent-harness-event-mapping.md](agent-harness-event-mapping.md))
 - `backend/src/lib/harness/turnOutputs.ts` - Reply formats: SSE (`SseTurnOutput`) and one JSON body (`JsonTurnOutput`)
 - `backend/src/lib/tools/` - Tool implementations directory:
   - `baseTool.js` - Tool factory with `createTool`
@@ -354,13 +354,13 @@ Located in `backend/src/lib/openaiProxy.js:296-303`:
 if (flags.hasTools) {
   // Tool orchestration path: the agent-core tool loop, as SSE or one JSON reply.
   const args = { body, bodyIn, config, res, req, persistence, provider, userId, abortContext };
-  return flags.streamToFrontend ? handleToolsStreamingHarness(args) : handleToolsJsonHarness(args);
+  return flags.streamToFrontend ? handleTurnStreamingHarness(args) : handleTurnJsonHarness(args);
 }
 ```
 
-### Streaming Mode (`handleToolsStreamingHarness`)
+### Streaming Mode (`handleTurnStreamingHarness`)
 
-**File:** `backend/src/lib/harness/harnessToolsStreaming.ts`
+**File:** `backend/src/lib/harness/harnessTurn.ts`
 
 > **Note:** Streaming orchestration now runs on `@qduc/agent-core`. The former
 > `toolsStreaming.js` loop was removed; references to it and its line numbers in
@@ -475,9 +475,9 @@ for (const toolCall of normalizedToolCalls) {
 }
 ```
 
-### Non-Streaming Mode (`handleToolsJsonHarness`)
+### Non-Streaming Mode (`handleTurnJsonHarness`)
 
-**File:** `backend/src/lib/harness/harnessToolsStreaming.ts` (reply format in `harness/turnOutputs.ts`)
+**File:** `backend/src/lib/harness/harnessTurn.ts` (reply format in `harness/turnOutputs.ts`)
 
 > **Note:** Non-streaming orchestration runs the same `@qduc/agent-core` turn as
 > streaming mode; only the reply differs (`JsonTurnOutput`). The former
@@ -1070,7 +1070,7 @@ This triggers:
 
 Tool calls track their **position in the assistant's text** for UI rendering:
 
-From `streamingHandler.js:158-160`:
+Legacy note: the plain handler that held this code (`streamingHandler.js`) was removed; `TurnEventSink` now records tool-call text offsets. The snippet shows the idea:
 
 ```javascript
 // Capture textOffset when tool call first appears
@@ -1728,7 +1728,7 @@ if (!toolCalls.length) {
 
 **Why:** Client receives conversation ID instantly, improving perceived performance.
 
-**Implementation:** `streamingHandler.js:96-104`
+**Implementation:** `SseTurnOutput`/`TurnEventSink` (`harness/`); the snippet is the former plain-handler version
 
 ```javascript
 // Emit conversation metadata upfront so clients receive

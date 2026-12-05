@@ -1,8 +1,10 @@
 # Agent harness: event mapping
 
-Status: **Part B of [#40](https://github.com/qduc/chat/issues/40) done.** Every request with tools runs
-on the harness: streaming requests reply with SSE, `stream: false` with one JSON body. Both legacy loops
-(`toolsStreaming.js`, `toolsJson.js`) and the `AGENT_HARNESS_TOOL_LOOP` flag are gone.
+Status: **Part B of [#40](https://github.com/qduc/chat/issues/40) done, and the plain path now runs here too.**
+Every chat completion runs on the harness, with tools or without: streaming requests reply with SSE,
+`stream: false` with one JSON body. Both legacy tool loops (`toolsStreaming.js`, `toolsJson.js`), the
+`AGENT_HARNESS_TOOL_LOOP` flag and the plain proxy handler (`streamingHandler.js`) are gone; there is no
+second turn loop. See [Request routing](#request-routing) and [Ownership](#who-owns-what-on-a-turn).
 
 The harness is `@qduc/agent-core`, developed in qduc/agent-runtime (`packages/core/`) and installed
 from npm at an exact version (`0.3.0-alpha.4`) in `backend/package.json` and `electron/package.json`.
@@ -43,13 +45,96 @@ For the packaged app, check the bundled copy: `<app>/resources/app.asar` (or `ap
 
 | File | Role |
 | --- | --- |
-| `harness/harnessToolsStreaming.ts` | The tool loop: builds the `TurnSpec`, runs `startTurn`, feeds the sink (`handleToolsStreamingHarness`, `handleToolsJsonHarness`) |
+| `harness/harnessTurn.ts` | The turn: builds the `TurnSpec`, runs `startTurn`, feeds the sink (`handleTurnStreamingHarness`, `handleTurnJsonHarness`) |
 | `harness/chatMessages.ts` | `Item[]` ⇄ Chat Completions messages, lossless (unmappable messages ride as `provider_input`) |
 | `harness/providerModel.ts` | Shared `Model.stream`: request building, ChatForge transport, chunk → `ModelEvent` |
 | `harness/models.ts` | One wrapper per provider (`OpenAIModel`, `AnthropicModel`, `GeminiModel`, `LlamaCppModel`), `createModel`, `createModelRegistry` |
 | `harness/tools.ts` | `toHarnessTool`, `createToolRegistry`; app context is `{ userId }` |
 | `harness/turnEventSink.ts` | `TurnEvent` → persistence, and client output through a `TurnOutput` |
 | `harness/turnOutputs.ts` | Reply formats: `SseTurnOutput` (what the legacy streaming loop sent), `JsonTurnOutput` (one body) |
+
+## Request routing
+
+Every model dispatch in the backend, and where it runs:
+
+| Request | Route | Class |
+| --- | --- | --- |
+| Chat completion, with or without tools, streaming or JSON | `openaiProxy.js` → `harness/harnessTurn.ts` → `startTurn` | Host-managed agent turn: **core** |
+| Conversation title (`ConversationTitleService`) | one direct `createOpenAIRequest` | Advisory single call, no history or tools: **pass-through** |
+| Judge (`POST /v1/chat/judge`, `routes/chat.js`) | one direct `createOpenAIRequest` | Advisory single call: **pass-through** |
+
+A request with no tools is still an agent turn: ChatForge owns its history, persistence, cancellation,
+retry notices and `previous_response_id` continuity. The only way a chat request used to
+skip the harness was a deployment with persistence off, and there sign-in itself fails (users live in the
+same database), so no authenticated request reaches the route. The plain proxy was deleted, not kept as dead code.
+
+A turn without tools offers the model no tools (`TurnSpec.tools` is empty); a request that lists tools
+offers those, or every registered tool if the specs carry no names (the legacy fallback).
+
+## Who owns what on a turn
+
+| Concern | Owner | How |
+| --- | --- | --- |
+| Model dispatch | ChatForge adapter (`providerModel.ts`, `createOpenAIRequest`) | one physical request per model call; the engine never sees HTTP |
+| HTTP retry of a failed request (5xx, 429, network) | **ChatForge transport**, once | `createOpenAIRequest`'s own backoff; each retry is announced to the client as `retry_status` through the model's `onRetry` host hook |
+| Turn-level recovery (silent retry, stream-cut retry, compaction) | core, **disabled** | the turn runs without `recovery`; core ignores adapter `retrying` events by design, which is why the host hook exists |
+| Reasoning-only response asked again | the model wrapper | stays inside the adapter: the engine will not replay a request once its reasoning has streamed |
+| Rejected `previous_response_id` retried with full history | the model wrapper | one extra request, announced as `retry_status` with `source: 'previous_response_id'` |
+| Tool execution, parallelism, iteration cap | core (`maxParallelToolCalls`, `limits.maxModelCalls`) | |
+| Cancellation | core (`handle.cancel()`) | driven by the stop endpoint's abort signal, or by a disconnect (below) |
+| Persistence, error text, `_conversation` metadata | ChatForge (`TurnEventSink`, `TurnOutput`) | |
+
+A failure therefore has exactly one retry loop. Measured: an upstream that always answers 500 receives 4
+requests (the first plus 3 transport retries), with or without tools, and `retry_status` arrives 3 times.
+Core's `recovery` must stay unset while the transport retries; if it is ever enabled, either the transport
+needs a no-retry switch or the host must stop announcing retries itself, or one failure would retry twice
+(`2 × (n + 1)` requests, the bug core fixed in 0.3.0-alpha.1).
+
+Core's recovery can withdraw text that was already displayed (`text_delta` with `withdrawn`). The sink
+already truncates persistence and sends a `content_withdrawn` event, but the frontend does not consume it,
+so do not enable core recovery until it does.
+
+## Disconnect and cancellation
+
+| Event | Plain chat (no tools) | Chat with tools |
+| --- | --- | --- |
+| Client stops via `/v1/chat/completions/stop` | upstream request aborted; partial reply kept, finalized `cancelled` | same |
+| Client connection drops, no stop | turn cancelled and upstream aborted; partial reply kept and marked `error` (regenerate is offered) | **turn keeps running** so tool results still land; the reply completes and is stored |
+| Non-streaming JSON request, client drops | no cancellation (nobody listens for it) | same |
+
+The asymmetry is the behaviour each path had before they were merged, preserved on purpose. Making
+disconnect uniform is a product decision (cost of an unread reply against losing a tool turn's side
+effects); it is a one-line change in `handleTurnStreamingHarness` (`cancelOnDisconnect`).
+
+## Wire differences when the plain path joined the harness
+
+Measured with `backend/test_support/turn-characterization` before and after. Unchanged: how many requests
+reach the provider (including retries), which tools the model is offered, the persisted messages for a
+normal reply, the stop-then-follow-up result, the plain JSON error contract (`502 upstream_error` carrying
+the provider's status, message and body; other failures `500 upstream_error`), and the plain error text
+(`[Error: <provider message>]`).
+
+Changed on purpose, for plain chats:
+
+- A stream cut after output now ends cleanly: the error text, `finish_reason: "error"`, `_conversation`, `[DONE]`.
+  The old handler just stopped writing and sent no finish or `[DONE]`.
+- A non-streaming reply is now stored `final` with its content. The old path left the assistant row in
+  `streaming` with empty content.
+- A closing chunk with `finish_reason` is sent once per reply, after the usage chunk (previously the
+  provider's own finish chunk, before usage), and the first delta carries `role: "assistant"`.
+- `_conversation` is sent at the start and again before `[DONE]` (the old path sent it twice at the start).
+- JSON replies gain `tool_events` and `usage.model`.
+- Provider-forwarded fields the harness does not model (for example `logprobs`) are no longer relayed.
+
+Changed for chats with tools: `retry_status` now reaches the client, a retried 5xx reads `Upstream API error
+(500): <provider message>` instead of embedding the raw JSON body, and the same `finish_reason` and `role`
+fields appear.
+
+## Verifying a turn ran through core
+
+Each turn logs `harness:turn_started` (`turnId`, `conversationId`, `toolCount`, provider and model) and
+`harness:turn_ended` (`result`: `completed`, `cancelled`, `failed`, `interrupted`). Title and judge calls
+log neither. To check a journey, send a message and look for the pair with the right `toolCount`.
 
 ## Building a turn
 
@@ -192,7 +277,7 @@ None of these needed a local workaround in Part A; each is a candidate Term2 iss
 - [x] Install the package (from npm); delete `contracts.ts`; fix imports;
       `npm run typecheck` checks the wrappers against the package's declarations.
 - [x] Build the `TurnSpec` (table above), `startTurn`, feed each event to `TurnEventSink`, then
-      accept it (`harness/harnessToolsStreaming.ts`).
+      accept it (`harness/harnessTurn.ts`).
 - [x] Route-level tests over a scripted upstream (`__tests__/harness/toolLoop.test.js`): tool call
       then answer, reasoning-only retry and exhaustion, iteration cap, upstream error, a throwing
       tool, malformed tool-call JSON, `provider_stream: false`, text before tool calls, two calls in

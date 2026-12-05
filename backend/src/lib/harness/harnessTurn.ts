@@ -1,8 +1,8 @@
 /**
- * The tool loop: every request with tools runs here, through `startTurn` from
- * `@qduc/agent-core` (see openaiProxy.js). Streaming requests get SSE
- * (`handleToolsStreamingHarness`); `stream: false` gets one JSON reply
- * (`handleToolsJsonHarness`). Both drive the same turn and the same persistence.
+ * Every host-managed agent turn, with or without tools, runs here through `startTurn`
+ * from `@qduc/agent-core` (see openaiProxy.js). Streaming requests get SSE
+ * (`handleTurnStreamingHarness`); `stream: false` gets one JSON reply
+ * (`handleTurnJsonHarness`). Both drive the same turn and the same persistence.
  *
  * Event-to-persistence mapping lives in `TurnEventSink`, the wire format in
  * turnOutputs.ts; this file only builds the turn and drives it.
@@ -12,14 +12,14 @@ import { randomUUID } from 'node:crypto';
 import { startTurn } from '@qduc/agent-core';
 import type { InteractionRequest, ReasoningEffort, TurnDeps, TurnId, TurnSpec } from '@qduc/agent-core';
 import { createProvider } from '../providers/index.js';
-import { setupStreamingHeaders } from '../streamingHandler.js';
+import { setupStreamingHeaders } from '../streamUtils.js';
 import { buildConversationMessagesWithResumeAsync } from '../toolOrchestrationUtils.js';
 import { getUserMaxToolIterations } from '../../db/users.js';
 import { logger } from '../../logger.js';
 import { chatMessagesToItems } from './chatMessages.ts';
 import type { ChatMessage } from './chatMessages.ts';
 import { createModel, createModelRegistry } from './models.ts';
-import type { ChatForgeProvider, ChatForgeRuntimeConfig } from './providerModel.ts';
+import type { ChatForgeProvider, ChatForgeRuntimeConfig, UpstreamFailureInfo } from './providerModel.ts';
 import { createToolRegistry } from './tools.ts';
 import type { ChatForgeToolContext } from './tools.ts';
 import { TurnEventSink } from './turnEventSink.ts';
@@ -64,11 +64,11 @@ type TurnArgs<Res> = {
   readonly persistence?: (SinkPersistence & { readonly conversationId?: string | null }) | null;
   readonly provider?: ChatForgeProvider | null;
   readonly userId?: string | null;
-  readonly abortContext?: { readonly signal?: AbortSignal | null } | null;
+  readonly abortContext?: { readonly signal?: AbortSignal | null; readonly cancelState?: { readonly cancelled?: boolean } } | null;
 };
 
-export type HarnessToolsStreamingArgs = TurnArgs<SseResponse & { setHeader?(name: string, value: string): unknown }>;
-export type HarnessToolsJsonArgs = TurnArgs<JsonResponse>;
+export type HarnessTurnStreamingArgs = TurnArgs<SseResponse & { setHeader?(name: string, value: string): unknown }>;
+export type HarnessTurnJsonArgs = TurnArgs<JsonResponse>;
 
 /** Same parallel settings the legacy loop reads; 1 means sequential. */
 function maxParallelToolCalls(bodyIn: IncomingBody, config: HarnessConfig): number {
@@ -80,10 +80,20 @@ function maxParallelToolCalls(bodyIn: IncomingBody, config: HarnessConfig): numb
   return Number.isFinite(concurrency) && concurrency >= 1 ? Math.floor(concurrency) : 1;
 }
 
-/** Tool names the request enabled; undefined offers every registered tool, as the legacy fallback does. */
+/** Whether the request enables any tools. A turn without them is a plain chat and offers the model none. */
+function requestsTools(body: RequestBody): boolean {
+  return Array.isArray(body.tools) && body.tools.length > 0;
+}
+
+/** Tool names the request enabled: none for a plain chat; unnamed specs offer every registered tool, as the legacy fallback does. */
 function enabledToolNames(body: RequestBody): string[] | undefined {
-  if (!Array.isArray(body.tools) || body.tools.length === 0) return undefined;
-  return body.tools.map((tool) => tool.function?.name).filter((name): name is string => Boolean(name));
+  if (!requestsTools(body)) return [];
+  const names = enabledToolNamesOf(body);
+  return names.length > 0 ? names : undefined;
+}
+
+function enabledToolNamesOf(body: RequestBody): string[] {
+  return (body.tools ?? []).map((tool) => tool.function?.name).filter((name): name is string => Boolean(name));
 }
 
 function reasoningEffort(value: unknown): ReasoningEffort | undefined {
@@ -107,27 +117,44 @@ function providerOptions(body: RequestBody): Record<string, unknown> {
 }
 
 /** Streaming reply: SSE chunks as the turn runs. */
-export async function handleToolsStreamingHarness(args: HarnessToolsStreamingArgs): Promise<void> {
+export async function handleTurnStreamingHarness(args: HarnessTurnStreamingArgs): Promise<void> {
   setupStreamingHeaders(args.res);
-  return runToolTurn(args, (model, completionId) => new SseTurnOutput(args.res, model, completionId));
+  // A plain chat stops paying for a reply nobody reads when the client disconnects. A turn with
+  // tools keeps running so its tool results still land (the policy each path has always had).
+  return runTurn(args, (model, completionId) => new SseTurnOutput(args.res, model, completionId), {
+    cancelOnDisconnect: !requestsTools(args.body),
+  });
 }
 
-/** `stream: false`: one JSON reply once the turn ends. */
-export async function handleToolsJsonHarness(args: HarnessToolsJsonArgs): Promise<void> {
-  return runToolTurn(args, (model, completionId) => new JsonTurnOutput(args.res, model, completionId));
+/**
+ * `stream: false`: one JSON reply once the turn ends. A request without tools keeps the
+ * plain chat error contract (`upstream_error`); one with tools reports `tool_orchestration_error`.
+ */
+export async function handleTurnJsonHarness(args: HarnessTurnJsonArgs): Promise<void> {
+  const plainChat = !requestsTools(args.body);
+  return runTurn(
+    args,
+    (model, completionId, upstreamFailure) =>
+      new JsonTurnOutput(args.res, model, completionId, plainChat ? upstreamFailure : undefined),
+    {},
+  );
 }
 
-async function runToolTurn<Res>(
-  { body, bodyIn, config, req, persistence = null, provider = null, userId = null, abortContext = null }: TurnArgs<Res>,
-  createOutput: (model: string, completionId: string) => TurnOutput,
+async function runTurn<Res>(
+  { body, bodyIn, config, req, res, persistence = null, provider = null, userId = null, abortContext = null }: TurnArgs<Res>,
+  createOutput: (model: string, completionId: string, upstreamFailure: () => UpstreamFailureInfo | null) => TurnOutput,
+  { cancelOnDisconnect = false }: { readonly cancelOnDisconnect?: boolean } = {},
 ): Promise<void> {
   const signal = abortContext?.signal ?? null;
   const providerId = bodyIn?.provider_id || req.header('x-provider-id') || undefined;
   const modelId = body.model || config.defaultModel || '';
   const completionId = bodyIn?.id || `chatcmpl-${Date.now()}`;
 
+  // Set once the model exists; the reply reads what the provider said when a turn fails.
+  let upstreamFailure: () => UpstreamFailureInfo | null = () => null;
+
   const sink = new TurnEventSink({
-    output: createOutput(modelId, completionId),
+    output: createOutput(modelId, completionId, () => upstreamFailure()),
     persistence,
     model: modelId,
     completionId,
@@ -157,7 +184,10 @@ async function runToolTurn<Res>(
       userId,
       stream: body.provider_stream !== false,
       resumeFrom: built.resumeFrom,
+      onRetry: (info) => sink.transportRetry(info),
+      bareProviderErrors: !requestsTools(body),
     });
+    upstreamFailure = () => model.upstreamFailureInfo;
     const toolContext: ChatForgeToolContext = { userId };
     const tools = createToolRegistry(enabledToolNames(body));
     const turnId = randomUUID() as TurnId;
@@ -192,36 +222,55 @@ async function runToolTurn<Res>(
     };
   } catch (error) {
     // Setup failed before a turn existed: report it the way a failed turn ends.
-    logger.error({ msg: '[harness tool loop] setup error', err: error });
+    logger.error({ msg: '[harness turn] setup error', err: error });
     const message = error instanceof Error ? error.message : String(error);
     sink.handle({ type: 'turn_ended', result: { kind: 'failed', error: { kind: 'provider', message, retryable: false } } });
     return;
   }
 
   const handle = startTurn(spec, deps);
+  logger.info({
+    msg: 'harness:turn_started',
+    turnId: spec.turnId,
+    conversationId: persistence?.conversationId ?? null,
+    toolCount: spec.tools.length,
+    provider: spec.model.provider,
+    model: spec.model.model,
+  });
   const onAbort = () => handle.cancel();
   if (signal?.aborted) onAbort();
   else signal?.addEventListener('abort', onAbort, { once: true });
+  const response = res as { on?: (event: 'close', listener: () => void) => unknown; off?: (event: 'close', listener: () => void) => unknown; writableEnded?: boolean };
+  const onDisconnect = () => {
+    if (sink.isEnded || response.writableEnded) return;
+    if (!abortContext?.cancelState?.cancelled) sink.markDisconnected();
+    handle.cancel();
+  };
+  if (cancelOnDisconnect) response.on?.('close', onDisconnect);
 
   try {
     for await (const { event, token } of handle.events) {
       sink.handle(event);
       handle.accept(token);
+      if (event.type === 'turn_ended') {
+        logger.info({ msg: 'harness:turn_ended', turnId: spec.turnId, result: event.result.kind });
+      }
       // ChatForge tools never ask; refuse rather than leave the turn waiting forever.
       if (event.type === 'interaction_required') denyInteraction(handle, event.request);
     }
   } catch (error) {
-    logger.error({ msg: '[harness tool loop] error', err: error });
+    logger.error({ msg: '[harness turn] error', err: error });
     const message = error instanceof Error ? error.message : String(error);
     sink.handle({ type: 'turn_ended', result: { kind: 'failed', error: { kind: 'provider', message, retryable: false } } });
   } finally {
     signal?.removeEventListener('abort', onAbort);
+    if (cancelOnDisconnect) response.off?.('close', onDisconnect);
     // The turn ended without a turn_ended event reaching the sink; close the reply cleanly.
     sink.abandon();
   }
 }
 
 function denyInteraction(handle: ReturnType<typeof startTurn>, request: InteractionRequest): void {
-  logger.warn({ msg: '[harness tool loop] unexpected interaction request', toolName: request.toolName, kind: request.kind });
+  logger.warn({ msg: '[harness turn] unexpected interaction request', toolName: request.toolName, kind: request.kind });
   handle.answer(request.requestId, { kind: 'deny', reason: 'ChatForge does not support tool approvals' });
 }

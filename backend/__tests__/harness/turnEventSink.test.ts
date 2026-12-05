@@ -120,7 +120,7 @@ describe('TurnEventSink', () => {
     const out = payloads();
     const deltas = out.flatMap((p) => (typeof p === 'object' && p.choices ? [p.choices[0].delta] : []));
     expect(deltas).toEqual([
-      { reasoning_content: 'Need a search.' },
+      { role: 'assistant', reasoning_content: 'Need a search.' },
       { content: 'Let me ' },
       { content: 'check.' },
       { reasoning_details: [{ type: 'reasoning.text', index: 0, text: 'Need a search.' }] },
@@ -130,7 +130,11 @@ describe('TurnEventSink', () => {
       { tool_output: { tool_call_id: 'call_1', name: 'web_search', output: '{"results":[]}' } },
       { tool_output: { tool_call_id: 'call_1', name: 'web_search', output: '{"results":[]}' } },
       { content: 'Nothing found.' },
+      {}, // the closing chunk, carrying the finish reason
     ]);
+    const finishReasons = out.flatMap((p) => (typeof p === 'object' && p.choices ? [p.choices[0].finish_reason] : []));
+    expect(finishReasons.at(-1)).toBe('stop');
+    expect(finishReasons.slice(0, -1).every((reason) => reason == null)).toBe(true);
     expect(out).toContainEqual({ usage: { prompt_tokens: 20, completion_tokens: 9, reasoning_tokens: 4 }, model: 'gpt-x' });
     expect(out.at(-1)).toBe('[DONE]');
     expect(res.writableEnded).toBe(true);
@@ -253,6 +257,98 @@ describe('TurnEventSink', () => {
       {
         type: 'retry_status',
         value: expect.objectContaining({ modelId: 'm', providerId: 'p1', attempt: 1, maxRetries: 3, retryAfterMs: 500 }),
+      },
+    ]);
+  });
+
+  describe('a reply with no tools (ported from the retired plain streaming handler)', () => {
+    const partial: TurnEvent[] = [
+      { type: 'text_delta', delta: 'Part', modelStep: 1 },
+      {
+        type: 'model_response_completed',
+        modelStep: 1,
+        stopReason: 'end_turn',
+        providerMetadata: { chatforge: { finishReason: 'stop', responseId: 'resp_placeholder' } },
+      },
+    ];
+
+    test('a cancelled reply clears the response id before the final write', () => {
+      const { res } = fakeResponse();
+      const { persistence, calls } = recordingPersistence();
+      const sink = new TurnEventSink({ res, persistence, model: 'm' });
+      for (const event of partial) sink.handle(event);
+      sink.handle({ type: 'turn_ended', result: { kind: 'cancelled' } });
+
+      const names = calls.map(([name]) => name);
+      expect(calls.at(-1)).toEqual(['recordAssistantFinal', expect.objectContaining({ finishReason: 'cancelled' })]);
+      expect(names.indexOf('clearResponseId')).toBeGreaterThanOrEqual(0);
+      expect(names.indexOf('clearResponseId')).toBeLessThan(names.lastIndexOf('recordAssistantFinal'));
+    });
+
+    test('a completed reply keeps the response id', () => {
+      const { res } = fakeResponse();
+      const { persistence, calls } = recordingPersistence();
+      const sink = new TurnEventSink({ res, persistence, model: 'm' });
+      for (const event of partial) sink.handle(event);
+      sink.handle({ type: 'turn_ended', result: { kind: 'completed' } });
+
+      expect(calls.some(([name]) => name === 'clearResponseId')).toBe(false);
+      expect(calls).toContainEqual(['setResponseId', 'resp_placeholder']);
+      expect(calls.at(-1)).toEqual(['recordAssistantFinal', expect.objectContaining({ finishReason: 'stop' })]);
+    });
+
+    test('a client that disconnects without asking to stop leaves an errored reply; an explicit stop does not', () => {
+      for (const disconnected of [true, false]) {
+        const { res } = fakeResponse();
+        const { persistence, calls } = recordingPersistence();
+        const sink = new TurnEventSink({ res, persistence, model: 'm' });
+        for (const event of partial) sink.handle(event);
+        if (disconnected) sink.markDisconnected();
+        sink.handle({ type: 'turn_ended', result: { kind: 'cancelled' } });
+
+        const names = calls.map(([name]) => name);
+        expect(names.includes('markError')).toBe(disconnected);
+        expect(calls.some(([name, arg]) => name === 'recordAssistantFinal' && (arg as { finishReason?: string })?.finishReason === 'cancelled')).toBe(!disconnected);
+      }
+    });
+
+    test('a failed reply shows the provider failure, drops the response id and finishes as an error', () => {
+      const { res, payloads } = fakeResponse();
+      const { persistence, calls } = recordingPersistence();
+      const sink = new TurnEventSink({ res, persistence, model: 'm' });
+      sink.handle({
+        type: 'turn_ended',
+        result: { kind: 'failed', error: { kind: 'provider', message: 'No credits remaining', retryable: false } },
+      });
+
+      expect(persistence.content()).toBe('[Error: No credits remaining]');
+      expect(calls.some(([name]) => name === 'clearResponseId')).toBe(true);
+      const sent = JSON.stringify(payloads());
+      expect(sent).toContain('No credits remaining');
+      expect(sent).toContain('"finish_reason":"error"');
+    });
+  });
+
+  test('transport retries surface as retry_status events with the legacy payload', () => {
+    const { res, payloads } = fakeResponse();
+    const sink = new TurnEventSink({ res, model: 'm', providerId: 'p1' });
+
+    sink.transportRetry({ status: 503, attempt: 2, maxRetries: 3, retryAfterMs: 750, errorMessage: 'busy' });
+
+    expect(payloads()).toEqual([
+      {
+        type: 'retry_status',
+        value: {
+          source: 'provider',
+          modelId: 'm',
+          providerId: 'p1',
+          status: 503,
+          attempt: 2,
+          maxRetries: 3,
+          retryAfterMs: 750,
+          errorMessage: 'busy',
+          errorPreview: null,
+        },
       },
     ]);
   });
