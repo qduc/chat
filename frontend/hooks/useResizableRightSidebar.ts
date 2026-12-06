@@ -7,6 +7,7 @@ const MAX_RIGHT_SIDEBAR_WIDTH = 560;
 
 interface UseResizableRightSidebarOptions {
   collapsed: boolean;
+  side?: 'left' | 'right';
 }
 
 interface UseResizableRightSidebarReturn {
@@ -22,7 +23,9 @@ interface UseResizableRightSidebarReturn {
  */
 export function useResizableRightSidebar({
   collapsed,
+  side = 'right',
 }: UseResizableRightSidebarOptions): UseResizableRightSidebarReturn {
+  const storageKey = side === 'left' ? 'leftSidebarWidth' : 'rightSidebarWidth';
   const [width, setWidth] = useState(DEFAULT_RIGHT_SIDEBAR_WIDTH);
   const [isResizing, setIsResizing] = useState(false);
 
@@ -34,7 +37,7 @@ export function useResizableRightSidebar({
   // Restore persisted width on mount
   useEffect(() => {
     const storedWidth =
-      typeof window !== 'undefined' ? window.localStorage.getItem('rightSidebarWidth') : null;
+      typeof window !== 'undefined' ? window.localStorage.getItem(storageKey) : null;
     if (!storedWidth) return;
     const parsed = Number.parseInt(storedWidth, 10);
     if (Number.isFinite(parsed)) {
@@ -43,14 +46,14 @@ export function useResizableRightSidebar({
       const timer = setTimeout(() => setWidth(clamped), 0);
       return () => clearTimeout(timer);
     }
-  }, []);
+  }, [storageKey]);
 
   // Persist width to localStorage whenever it changes (unless collapsed)
   useEffect(() => {
     if (collapsed) return;
     if (typeof window === 'undefined') return;
-    window.localStorage.setItem('rightSidebarWidth', String(width));
-  }, [width, collapsed]);
+    window.localStorage.setItem(storageKey, String(width));
+  }, [width, collapsed, storageKey]);
 
   const clampWidth = useCallback((value: number) => {
     return Math.min(Math.max(value, MIN_RIGHT_SIDEBAR_WIDTH), MAX_RIGHT_SIDEBAR_WIDTH);
@@ -92,11 +95,11 @@ export function useResizableRightSidebar({
   const handleResizeMove = useCallback(
     (event: PointerEvent) => {
       if (!isResizingRef.current) return;
-      const delta = resizeStateRef.current.startX - event.clientX;
+      const delta = (event.clientX - resizeStateRef.current.startX) * (side === 'left' ? 1 : -1);
       const nextWidth = resizeStateRef.current.startWidth + delta;
       scheduleWidthUpdate(nextWidth);
     },
-    [scheduleWidthUpdate]
+    [scheduleWidthUpdate, side]
   );
 
   // Attach global pointer listeners only while actively resizing.
@@ -106,9 +109,11 @@ export function useResizableRightSidebar({
     const handlePointerUp = () => stopResizing();
     window.addEventListener('pointermove', handlePointerMove);
     window.addEventListener('pointerup', handlePointerUp);
+    window.addEventListener('pointercancel', handlePointerUp);
     return () => {
       window.removeEventListener('pointermove', handlePointerMove);
       window.removeEventListener('pointerup', handlePointerUp);
+      window.removeEventListener('pointercancel', handlePointerUp);
     };
   }, [isResizing, handleResizeMove, stopResizing]);
 

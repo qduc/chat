@@ -93,6 +93,10 @@ export function ChatV2() {
   const rightSidebar = useResizableRightSidebar({
     collapsed: chat.rightSidebarCollapsed,
   });
+  const leftSidebar = useResizableRightSidebar({
+    collapsed: chat.sidebarCollapsed,
+    side: 'left',
+  });
 
   const {
     messageListRef,
@@ -695,12 +699,24 @@ export function ChatV2() {
             transition-transform duration-200
           `}
         >
+          {!chat.sidebarCollapsed && (
+            <PanelEdge
+              side="right"
+              direction="left"
+              hint="Drag to resize"
+              onDragStart={leftSidebar.handleResizeStart}
+              active={leftSidebar.isResizing}
+              className="z-50"
+            />
+          )}
           <ChatSidebar
             conversations={chat.conversations}
             nextCursor={chat.nextCursor}
             loadingConversations={chat.loadingConversations}
             conversationId={chat.conversationId}
             collapsed={chat.sidebarCollapsed}
+            width={isMobile ? undefined : leftSidebar.width}
+            isResizing={leftSidebar.isResizing}
             onSelectConversation={handleSelectConversation}
             onDeleteConversation={chat.deleteConversation}
             onLoadMore={chat.loadMoreConversations}
@@ -913,13 +929,12 @@ export function ChatV2() {
               chat.rightSidebarCollapsed ? 'invisible translate-x-full md:hidden' : 'translate-x-0'
             )}
           >
-            {/* Whole left border: click to close, drag to resize (desktop). */}
+            {/* Whole left border: drag to resize (desktop). */}
             {!chat.rightSidebarCollapsed && (
               <PanelEdge
                 side="left"
                 direction="right"
-                hint={`Drag to resize, click to close (${sidebarShortcut(modKey, 'details')})`}
-                onToggle={chat.toggleRightSidebar}
+                hint="Drag to resize"
                 onDragStart={rightSidebar.handleResizeStart}
                 active={rightSidebar.isResizing}
               />

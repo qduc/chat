@@ -13,8 +13,8 @@ interface PanelEdgeProps {
   direction: 'left' | 'right';
   /** Native tooltip text, e.g. "Collapse sidebar (Ctrl+\)". */
   hint: string;
-  onToggle: () => void;
-  /** Optional drag behaviour (resizing); a press that barely moves still toggles. */
+  onToggle?: () => void;
+  /** Optional drag behaviour (resizing). */
   onDragStart?: (event: ReactPointerEvent<HTMLDivElement>) => void;
   /** Keeps the edge lit while a drag is in progress. */
   active?: boolean;
@@ -55,7 +55,8 @@ export function PanelEdge({
       )}
       onPointerMove={(event) => {
         const box = ref.current?.getBoundingClientRect();
-        if (box) ref.current?.style.setProperty('--edge-y', `${event.clientY - box.top}px`);
+        if (onToggle && box)
+          ref.current?.style.setProperty('--edge-y', `${event.clientY - box.top}px`);
       }}
       onPointerDown={(event) => {
         if (event.button !== 0) return;
@@ -66,7 +67,7 @@ export function PanelEdge({
         const start = downX.current;
         downX.current = null;
         if (start !== null && Math.abs(event.clientX - start) > CLICK_SLOP) return;
-        onToggle();
+        onToggle?.();
       }}
     >
       <span
@@ -75,16 +76,18 @@ export function PanelEdge({
           side === 'left' ? 'left-0' : 'right-0'
         )}
       />
-      <span
-        className={cn(
-          'pointer-events-none absolute top-(--edge-y,50%) flex size-6 -translate-y-1/2 items-center justify-center',
-          'rounded-full border border-line-strong bg-surface text-fg-muted opacity-0 transition-opacity',
-          'group-hover/edge:opacity-100 group-data-active/edge:opacity-0 [&_svg]:size-4',
-          side === 'left' ? 'left-0 -translate-x-1/2' : 'right-0 translate-x-1/2'
-        )}
-      >
-        <Chevron />
-      </span>
+      {onToggle && (
+        <span
+          className={cn(
+            'pointer-events-none absolute top-(--edge-y,50%) flex size-6 -translate-y-1/2 items-center justify-center',
+            'rounded-full border border-line-strong bg-surface text-fg-muted opacity-0 transition-opacity',
+            'group-hover/edge:opacity-100 group-data-active/edge:opacity-0 [&_svg]:size-4',
+            side === 'left' ? 'left-0 -translate-x-1/2' : 'right-0 translate-x-1/2'
+          )}
+        >
+          <Chevron />
+        </span>
+      )}
     </div>
   );
 }

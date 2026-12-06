@@ -14,7 +14,6 @@ import { cn } from '../lib/cn';
 import { Button, IconButton } from './ui/Button';
 import { Input } from './ui/Input';
 import { Logo } from './ui/Logo';
-import { PanelEdge } from './ui/PanelEdge';
 import { sidebarShortcut, useModKey } from '../lib/shortcuts';
 
 interface ChatSidebarProps {
@@ -23,6 +22,8 @@ interface ChatSidebarProps {
   loadingConversations: boolean;
   conversationId: string | null;
   collapsed: boolean;
+  width?: number;
+  isResizing?: boolean;
   onSelectConversation: (id: string) => void;
   onDeleteConversation: (id: string) => void;
   onLoadMore: () => void;
@@ -40,6 +41,8 @@ export function ChatSidebar({
   loadingConversations,
   conversationId,
   collapsed,
+  width,
+  isResizing = false,
   onSelectConversation,
   onDeleteConversation,
   onLoadMore,
@@ -57,20 +60,16 @@ export function ChatSidebar({
   return (
     <aside
       aria-label="Conversation history"
+      style={!collapsed && width ? { width } : undefined}
       title={collapsed ? expandHint : undefined}
       // The collapsed rail is one big expand target: a click on any empty part opens it.
       onClick={collapsed ? (e) => e.target === e.currentTarget && onToggleCollapse() : undefined}
       className={cn(
-        'relative z-40 flex h-full flex-col border-r border-line bg-canvas-subtle md:transition-[width]',
+        'relative z-40 flex h-full flex-col border-r border-line bg-canvas-subtle',
+        !isResizing && 'md:transition-[width]',
         collapsed ? 'w-16 items-center gap-2 px-2 py-3 md:cursor-pointer' : 'w-72 gap-4 p-3 sm:w-80'
       )}
     >
-      <PanelEdge
-        side="right"
-        direction={collapsed ? 'right' : 'left'}
-        hint={collapsed ? expandHint : collapseHint}
-        onToggle={onToggleCollapse}
-      />
       {collapsed ? (
         // Collapsed state - minimal UI
         <>
