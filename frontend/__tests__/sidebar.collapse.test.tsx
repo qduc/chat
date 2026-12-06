@@ -393,17 +393,16 @@ describe('Sidebar Collapse Functionality', () => {
     });
   });
 
-  test('clicking the sidebar edge collapses it, and the empty rail expands it', async () => {
+  test('sidebar resize edge does not collapse it, and the empty rail expands it', async () => {
     const user = userEvent.setup();
     renderWithProviders(<Chat />);
 
     const leftSidebar = await waitForLeftSidebar();
-    await user.click(within(leftSidebar).getByTestId('panel-edge'));
-    await waitFor(() => {
-      expect(
-        within(leftSidebar).getByRole('button', { name: 'Expand sidebar' })
-      ).toBeInTheDocument();
-    });
+    await user.click(screen.getAllByTestId('panel-edge')[0]);
+    expect(
+      within(leftSidebar).getByRole('button', { name: 'Collapse sidebar' })
+    ).toBeInTheDocument();
+    await user.click(within(leftSidebar).getByRole('button', { name: 'Collapse sidebar' }));
 
     // Any empty part of the collapsed rail expands it again.
     await user.click(leftSidebar);
@@ -419,19 +418,19 @@ describe('Sidebar Collapse Functionality', () => {
     expect(within(leftSidebar).getByRole('button', { name: 'Expand sidebar' })).toBeInTheDocument();
   });
 
-  test('chat details edge closes on click but not after a drag', async () => {
+  test('chat details resize edge does not close on click or drag', async () => {
     // jsdom has no PointerEvent, so fireEvent.pointerDown would drop clientX.
     if (typeof window.PointerEvent === 'undefined') {
       // @ts-expect-error: minimal polyfill for jsdom
       window.PointerEvent = class extends MouseEvent {};
     }
     renderWithProviders(<Chat />);
-    const leftSidebar = await waitForLeftSidebar();
+    await waitForLeftSidebar();
     const toggle = screen.getByRole('button', { name: 'Chat details' });
     if (toggle.getAttribute('aria-pressed') !== 'true') fireEvent.click(toggle);
     await waitFor(() => expect(toggle).toHaveAttribute('aria-pressed', 'true'));
 
-    const edge = screen.getAllByTestId('panel-edge').find((el) => !leftSidebar.contains(el))!;
+    const edge = screen.getAllByTestId('panel-edge')[1];
     // A drag (resize) ends with a click event far from where it started: no toggle.
     fireEvent.pointerDown(edge, { button: 0, clientX: 900 });
     fireEvent.click(edge, { clientX: 820 });
@@ -439,7 +438,7 @@ describe('Sidebar Collapse Functionality', () => {
 
     fireEvent.pointerDown(edge, { button: 0, clientX: 900 });
     fireEvent.click(edge, { clientX: 901 });
-    await waitFor(() => expect(toggle).toHaveAttribute('aria-pressed', 'false'));
+    expect(toggle).toHaveAttribute('aria-pressed', 'true');
   });
 
   test('Ctrl+Shift+\\ toggles chat details even though Shift turns the key into |', async () => {

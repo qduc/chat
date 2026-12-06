@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.21.1] - 2026-12-06
+
+### Added
+- Added resizable conversation history sidebar with a remembered width.
+- Added opt-in agent-wire streaming with live response text.
+
+### Changed
+- Sidebar edges now resize panels without accidentally collapsing them.
+- Moved chat completions to the agent-core harness and improved release pipeline performance.
+
+---
+
 ## [0.21.0] - 2026-11-18
 
 ### Added
